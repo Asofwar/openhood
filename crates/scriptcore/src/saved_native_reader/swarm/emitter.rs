@@ -219,6 +219,8 @@ pub(super) struct Emitter {
     attractor_weight: f32,
     /// Particles handed to the linked emitter since the graph last looked.
     pub(super) handoff: Vec<Particle>,
+    /// A hard start waits for its first update.
+    preroll: bool,
     /// Set when the linked emitter must wind down too.
     pub(super) release_link: bool,
     linked: bool,
@@ -308,6 +310,7 @@ impl Emitter {
             attractor: [0.; 3],
             attractor_weight: 0.,
             handoff: Vec::new(),
+            preroll: false,
             release_link: false,
             linked: false,
             receiver: false,
@@ -385,6 +388,7 @@ impl Emitter {
         let e = &effect.emitters[self.index];
         self.stopping = false;
         self.active = true;
+        self.preroll = false;
         self.phase = 0.;
         self.cycle = 0;
         self.clock = 0.;
@@ -403,6 +407,17 @@ impl Emitter {
         } else {
             0.
         };
+    }
+
+    /// A hard start adds the authored preroll to the first update. An emitter
+    /// that would be over after its last cycle does not start.
+    pub(super) fn start_hard(&mut self, rng: &mut ParticleRandom) {
+        let e = self.desc();
+        if e.rate_cycles > 0 && e.flags & (HOLD_LAST_CYCLE | CLAMP_TO_CYCLE) == 0 {
+            return;
+        }
+        self.start(rng);
+        self.preroll = true;
     }
 
     /// A soft stop lets existing particles finish. A hard stop retires them immediately.
@@ -514,6 +529,13 @@ impl Emitter {
     ) -> Result<()> {
         let effect = self.effect.clone();
         let e = &effect.emitters[self.index];
+        if std::mem::take(&mut self.preroll) {
+            if e.flags & CLAMP_TO_CYCLE != 0 {
+                self.phase = 1.;
+            } else {
+                dt += e.preroll;
+            }
+        }
         if e.flags & CLAMP_TO_CYCLE != 0 && !self.stopping {
             let left = ((1. - self.phase) * f64::from(e.rate_period)) as f32 - 0.01;
             dt = if left <= 0. { 0. } else { dt.min(left) };
@@ -1753,6 +1775,32 @@ pub(super) mod tests {
             out.push((e.particles.len(), e.is_active()));
         }
         Ok(out)
+    }
+
+    #[test]
+    fn a_hard_start_prerolls_and_leaves_out_limited_cycles() -> Result<()> {
+        let mut rng = ParticleRandom::new(1);
+        let mut born = |flags, cycles, hard| -> Result<(usize, bool)> {
+            let mut r = row(flags);
+            (r.emitter.preroll, r.emitter.rate_cycles) = (1., cycles);
+            let mut e = emitter(r)?;
+            if hard {
+                e.start_hard(&mut rng);
+            } else {
+                e.start(&mut rng);
+            }
+            Ok(run(&mut e, &[0.05])?[0])
+        };
+        // Ten particles a second that live ten seconds.
+        assert_eq!(born(0, 0, false)?, (0, true));
+        let (count, active) = born(0, 0, true)?;
+        assert!(active && count >= 9, "{count}");
+        assert_eq!(born(0, 2, false)?, (0, true));
+        assert_eq!(born(0, 2, true)?, (0, false));
+        assert!(born(HOLD_LAST_CYCLE, 2, true)?.0 >= 9);
+        // The clock begins at the end of the cycle and stays there.
+        assert_eq!(born(CLAMP_TO_CYCLE, 2, true)?, (0, true));
+        Ok(())
     }
 
     #[test]

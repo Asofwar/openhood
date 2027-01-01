@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use glam::{Vec2, Vec3};
+use glam::{UVec2, Vec2, Vec3};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{
     lot::world_roads::Curve,
@@ -23,6 +23,7 @@ use oh_formats::{
 use oh_render::preview::{prepare_mesh, PixelLayout, PreparedMesh, PreparedTexture};
 use oh_vfs::Vfs;
 
+use super::land_rim::Rim;
 use super::world_mesh::{self, Levels};
 use drape::Drape;
 use network::{Network, Node};
@@ -66,6 +67,8 @@ pub(in crate::lot_data) struct RoadChunk {
     pub tile: [u32; 2],
     pub sparse: Option<PreparedMesh>,
     pub dense: Option<PreparedMesh>,
+    /// The border of the dense streets.
+    pub rim: Rim,
 }
 
 pub(in crate::lot_data) struct PreparedRoads {
@@ -111,6 +114,26 @@ pub(in crate::lot_data) fn load_tile(
     prepare(world, vfs, place, (Levels::Both, &[tile]), centre, false)
 }
 
+/// World heights at the corners of the texels of a map of each tile, X first.
+/// `sides` counts the texels.
+pub(in crate::lot_data) fn tile_heights(
+    world: &Path,
+    tiles: &[[u32; 2]],
+    sides: &[[u32; 2]],
+) -> Result<Vec<Vec<f32>>> {
+    let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
+    let heights = Heights::read(&package)?;
+    let tile = |(tile, &[width, depth]): (&[u32; 2], &[u32; 2])| {
+        let corner = UVec2::from_array(*tile).as_vec2();
+        let metres = TILE_METRES as f32 / Vec2::new(width as f32, depth as f32);
+        (0..=depth)
+            .flat_map(|z| (0..=width).map(move |x| Vec2::new(x as f32, z as f32)))
+            .map(|step| heights.at(corner + step * metres))
+            .collect()
+    };
+    Ok(tiles.iter().zip(sides).map(tile).collect())
+}
+
 /// Builds the streets around `centre` on the `close` tiles and, with `beyond`,
 /// on all others that they cross.
 fn prepare(
@@ -145,32 +168,38 @@ fn prepare(
         if !crossed.contains(tile) {
             return Ok(None);
         }
-        drape.over(&[land(*tile, sparse)?])
+        let (land, rim) = land(*tile, sparse)?;
+        drape.over(&land, &rim)
     };
     let mut chunks = Vec::with_capacity(crossed.len());
     for tile in close {
+        let dense = (levels != Levels::Sparse)
+            .then(|| lay(tile, false))
+            .transpose()?
+            .flatten();
+        let (dense, rim) = dense.unzip();
         chunks.push(RoadChunk {
             tile: *tile,
             sparse: (levels != Levels::Dense)
                 .then(|| lay(tile, true))
                 .transpose()?
-                .flatten(),
-            dense: (levels != Levels::Sparse)
-                .then(|| lay(tile, false))
-                .transpose()?
-                .flatten(),
+                .flatten()
+                .map(|(streets, _)| streets),
+            dense,
+            rim: rim.unwrap_or_default(),
         });
     }
     for tile in crossed
         .iter()
         .filter(|tile| beyond && !close.contains(tile))
     {
-        let sparse = lay(tile, true)?;
+        let sparse = lay(tile, true)?.map(|(streets, _)| streets);
         if sparse.is_some() {
             chunks.push(RoadChunk {
                 tile: *tile,
                 sparse,
                 dense: None,
+                rim: Rim::default(),
             });
         }
     }

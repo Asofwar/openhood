@@ -139,6 +139,8 @@ struct Scope {
     /// Whether the visual that holds this one waits for it to end.
     counts: bool,
     selected: bool,
+    /// Its components start hard when the first LOD selects them.
+    hard: bool,
     running: bool,
     /// Stopped softly by the LOD of the visual that holds it. It still ends
     /// with a hard stop once no counted component is active.
@@ -447,6 +449,7 @@ impl Graph {
                 persistent: effect.flags & PERSISTENT != 0,
                 counts: true,
                 selected: false,
+                hard: false,
                 running: false,
                 winding: false,
                 limit: None,
@@ -796,6 +799,7 @@ impl Graph {
                     persistent: node.flags & PERSISTENT != 0,
                     counts,
                     selected: false,
+                    hard: false,
                     running: false,
                     winding: false,
                     limit: None,
@@ -960,6 +964,20 @@ impl Graph {
         pose: Option<ParticlePose>,
         rng: &mut ParticleRandom,
     ) -> Result<()> {
+        self.start_with(false, mixer, pose, rng)
+    }
+
+    /// A hard start shows the visual as if it had been running for a while:
+    /// parts with a limited number of cycles are over and do not start.
+    pub(super) fn start_with(
+        &mut self,
+        hard: bool,
+        mixer: &mut ObjectSounds,
+        pose: Option<ParticlePose>,
+        rng: &mut ParticleRandom,
+    ) -> Result<()> {
+        // Only the first LOD selection of a visual takes the transition over.
+        let first = self.occurrences.iter().all(|o| !o.selected);
         // A start rolls again, so what the last roll took has to go.
         for choice in &mut self.choices {
             choice.reached = false;
@@ -974,7 +992,7 @@ impl Graph {
             .occurrences
             .iter_mut()
             .filter(|o| o.selected)
-            .try_for_each(|o| o.start(mixer, pose, rng))
+            .try_for_each(|o| o.start(hard, mixer, pose, rng))
         {
             self.stop(true, mixer);
             return Err(error);
@@ -986,6 +1004,7 @@ impl Graph {
         self.scopes[0].selected = true;
         self.scopes[0].running = true;
         self.scopes[0].left = self.scopes[0].limit;
+        self.scopes[0].hard = hard && first;
         self.stopping = false;
         self.started = true;
         Ok(())
@@ -1015,9 +1034,10 @@ impl Graph {
         if let Child::Meta(source) = &mut self.occurrences[index].child {
             let handoff = std::mem::take(&mut source.handoff);
             let release = std::mem::take(&mut source.release_link);
+            let hard = source.hard_start;
             if let Child::Meta(next) = &mut self.occurrences[target].child {
                 if let Some((rng, host)) = heir {
-                    next.receive(handoff, rng, mixer, host)?;
+                    next.receive(handoff, hard, rng, mixer, host)?;
                 }
                 if release {
                     next.stop(false, mixer);
@@ -1201,7 +1221,7 @@ impl Graph {
             let scales = scales.filter(|_| holder.running && occurrence.chosen);
             if self.started {
                 match (scales, occurrence.selected) {
-                    (Some(_), false) => occurrence.start(mixer, Some(pose), random)?,
+                    (Some(_), false) => occurrence.start(holder.hard, mixer, Some(pose), random)?,
                     (None, true) => occurrence.stop(false, mixer),
                     _ => {}
                 }
@@ -1268,6 +1288,11 @@ impl Graph {
             }
             self.pass_on(index, Some((random, host)), mixer)?;
         }
+        if self.started {
+            for scope in &mut self.scopes {
+                scope.hard = false;
+            }
+        }
         if self.is_running() {
             self.end_finished(mixer);
         }
@@ -1284,7 +1309,11 @@ impl Graph {
                     .gates
                     .iter()
                     .all(|gate| gate.sample(pose, view).is_some());
+            let hard = parent.map(|parent| self.scopes[parent].hard);
             let scope = &mut self.scopes[index];
+            if let Some(hard) = hard.filter(|_| selected && !scope.selected) {
+                scope.hard = hard;
+            }
             // A start forgets the selection but not what ran before it.
             if selected != scope.selected || !selected && scope.running {
                 scope.winding = !selected && scope.running;
@@ -1484,18 +1513,22 @@ impl Child {
 impl Occurrence {
     fn start(
         &mut self,
+        hard: bool,
         mixer: &mut ObjectSounds,
         pose: Option<ParticlePose>,
         rng: &mut ParticleRandom,
     ) -> Result<()> {
         self.release_left = self.release;
         match &mut self.child {
+            Child::Particles(emitter) if hard => emitter.start_hard(rng),
             Child::Particles(emitter) => emitter.start(rng),
+            Child::Meta(meta) if hard => meta.start_hard(rng),
             Child::Meta(meta) => meta.start(rng),
             Child::Model(model) => model.start(),
             Child::Ribbon(trail) => trail.start(rng),
+            Child::Beam(beam) if hard => beam.start_hard(),
             Child::Beam(beam) => beam.start(),
-            Child::Sequence(sequence) => sequence.start(),
+            Child::Sequence(sequence) => sequence.start(hard),
             Child::Sound { prepared, voice } if voice.is_none() => {
                 let world = compose(pose.context("unresolved Swarm sound pose")?, self.parent);
                 *voice = Some(

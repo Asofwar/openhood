@@ -572,6 +572,43 @@ fn resolves_external_model_lods_without_loading_during_parse() {
 }
 
 #[test]
+fn a_model_names_the_boxes_and_the_range_of_its_fading() {
+    use oh_formats::rcol::modl::{camera_fade, CameraFade, FadeRange};
+    let corners = |low: f32, high: f32| [low, low, low, high, high, high].map(f32::to_bits);
+    let model = |version, boxes: &[[u32; 6]], kind, start: f32| {
+        let mut modl = tagged(b"MODL", &[version, 0]);
+        push(&mut modl, &corners(-4., 4.));
+        push(&mut modl, &[boxes.len() as u32]);
+        push(&mut modl, boxes.as_flattened());
+        push(&mut modl, &[kind, start.to_bits()]);
+        modl
+    };
+    let bounds = [[-4.; 3], [4.; 3]];
+    assert_eq!(
+        camera_fade(&model(0x102, &[corners(1., 2.)], 2, 0.)).unwrap(),
+        Some(CameraFade {
+            range: FadeRange::RabbitHole,
+            bounds,
+            boxes: vec![[[1.; 3], [2.; 3]]],
+        })
+    );
+    // Without boxes the bounds of the model count.
+    for (kind, range) in [(1, FadeRange::From(7.)), (3, FadeRange::Object)] {
+        assert_eq!(
+            camera_fade(&model(0x102, &[], kind, 7.)).unwrap(),
+            Some(CameraFade {
+                range,
+                bounds,
+                boxes: vec![bounds],
+            })
+        );
+    }
+    for (version, kind) in [(0x102, 0), (0x102, 4), (0x100, 2)] {
+        assert_eq!(camera_fade(&model(version, &[], kind, 7.)).unwrap(), None);
+    }
+}
+
+#[test]
 fn resolves_geometry_and_material_variants_for_each_internal_model_lod() {
     let first_key = key(types::MLOD, 2);
     let second_key = key(types::MLOD, 3);

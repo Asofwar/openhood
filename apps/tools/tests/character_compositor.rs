@@ -131,6 +131,39 @@ fn composed_layers_match_a_linear_light_reference() -> anyhow::Result<()> {
         );
         assert_eq!(compositor.resident_bytes(), 4 + 16 + 4);
     }
+    // Fair hair with a dark strand, then with a hole, in every fourth texel.
+    for (fourth, smaller) in [
+        ([0, 0, 0, 255], [202, 184, 131, 255]),
+        ([0; 4], [230, 210, 150, 191]),
+    ] {
+        let fair = [230, 210, 150, 255];
+        let rows = [[fair, fourth], [fair, fair]].map(|pair| pair.concat().repeat(128));
+        let hair = PreparedTexture {
+            size: [256; 2],
+            row_pitch: 1024,
+            layout: PixelLayout::Rgba8,
+            data: rows.concat().repeat(128),
+        };
+        let recipe = Recipe {
+            slot,
+            base: &hair,
+            layers: &[],
+        };
+        let compositor = Compositor::new(&device, 1 << 22);
+        let map = compositor.compose(&device, &queue, &recipe)?;
+        let half = compositor.downsample(&device, &queue, &map)?;
+        for (map, levels) in [(&map, 4), (&half, 3)] {
+            assert_eq!(map.texture().mip_level_count(), levels, "down to 32 texels");
+            let last = read_level(&device, &queue, map.texture(), levels - 1)?;
+            near(last, smaller);
+        }
+        near(read_pixel(&device, &queue, map.texture())?, fair);
+        near(read_pixel(&device, &queue, half.texture())?, smaller);
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        let bytes = [256, 128, 64, 32].map(|edge| 4 * edge * edge);
+        let kept = bytes.iter().chain(&bytes[1..]).sum::<usize>();
+        assert_eq!(compositor.resident_bytes(), kept);
+    }
     let renderer = PreviewRenderer::new(&device, &queue);
     let (bindings, draws) = renderer.bind_character_colors(
         &device,
@@ -264,6 +297,15 @@ fn read_pixel(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
 ) -> anyhow::Result<[u8; 4]> {
+    read_level(device, queue, texture, 0)
+}
+
+fn read_level(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    mip_level: u32,
+) -> anyhow::Result<[u8; 4]> {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Compositor test readback"),
         size: 256,
@@ -272,7 +314,10 @@ fn read_pixel(
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
+        wgpu::TexelCopyTextureInfo {
+            mip_level,
+            ..texture.as_image_copy()
+        },
         wgpu::TexelCopyBufferInfo {
             buffer: &buffer,
             layout: wgpu::TexelCopyBufferLayout {

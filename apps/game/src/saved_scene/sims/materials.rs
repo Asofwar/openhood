@@ -1,5 +1,5 @@
 //! Character color maps use the lot's mounted DDS and TONE resources.
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, thread};
 
 use anyhow::{ensure, Context, Result};
 use oh_assets::game_character::drawn_layer;
@@ -18,7 +18,10 @@ use oh_render::{
 use oh_ui::character_material::CharacterPaint;
 use oh_vfs::Vfs;
 
-use super::{read, Gpu};
+use super::{
+    dresser::{is_full, settle},
+    read, Gpu,
+};
 
 pub(super) struct Appearance {
     pub character: oh_assets::game_character::GameCharacter,
@@ -56,6 +59,34 @@ pub(super) struct Material {
 fn image(vfs: &Vfs, key: Tgi) -> Result<PreparedTexture> {
     ensure!(key.type_id == types::DDS, "invalid Sim image {key}");
     prepare_texture(&read(vfs, key)?, false).with_context(|| format!("decode Sim DDS {key}"))
+}
+
+/// A material and the slot of its map.
+type Bound = (Material, MaterialSlot);
+
+/// The part of the skin that shows through a garment of this category.
+fn region(category: u32) -> Option<SkinRegion> {
+    match category {
+        2 => Some(SkinRegion::Scalp),
+        3 => Some(SkinRegion::Face),
+        4..=7 => Some(SkinRegion::Body),
+        _ => None,
+    }
+}
+
+/// Divides materials, by their categories, into work for several threads.
+/// Those over the same skin stay together, because its map is painted once.
+fn shares(categories: impl Iterator<Item = u32>) -> Vec<Vec<usize>> {
+    let mut shares: Vec<(Option<SkinRegion>, Vec<usize>)> = Vec::new();
+    for (index, category) in categories.enumerate() {
+        let region = region(category);
+        let same = shares.iter_mut().find(|(r, _)| r.is_some() && *r == region);
+        match same {
+            Some((_, share)) => share.push(index),
+            None => shares.push((region, vec![index])),
+        }
+    }
+    shares.into_iter().map(|(_, share)| share).collect()
 }
 
 impl Appearance {
@@ -124,9 +155,65 @@ impl Appearance {
             .collect()
     }
 
-    /// Composes all maps or none.
+    /// Composes all maps or none, for a caller that waits for them. Maps that
+    /// do not fit into the budget together are composed one after another.
     pub fn compose(&self, vfs: &Vfs, gpu: Gpu<'_>, compositor: &Compositor) -> Result<Colors> {
-        self.compose_each(vfs, gpu, compositor, &mut |outcome| outcome)
+        match self.compose_together(vfs, gpu, compositor) {
+            Err(error) if is_full(&error) => {
+                // Frees the sources of the maps that were given up.
+                settle(gpu)?;
+                self.compose_each(vfs, gpu, compositor, &mut |outcome| {
+                    settle(gpu)?;
+                    outcome
+                })
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// Each core takes a part of the maps, see [`shares`].
+    fn compose_together(&self, vfs: &Vfs, gpu: Gpu<'_>, compositor: &Compositor) -> Result<Colors> {
+        let (coat, tone) = self.base(vfs, &mut Err)?;
+        let (bound, slots) = self.slots()?;
+        let base = (tone.as_ref(), coat.as_ref());
+        let run = |share: Vec<usize>| -> Result<Vec<_>> {
+            // Error scopes belong to a thread, so the caller does not see this one.
+            let validation = gpu.0.push_error_scope(wgpu::ErrorFilter::Validation);
+            let paint = CharacterPaint(vfs);
+            let mut skin = BTreeMap::new();
+            let maps = share
+                .into_iter()
+                .map(|index| {
+                    let gpu = (gpu.0, gpu.1, compositor);
+                    let map = self.color((vfs, &paint), gpu, bound[index], base, &mut skin);
+                    (index, map)
+                })
+                .collect();
+            match pollster::block_on(validation.pop()) {
+                Some(error) => Err(error).context("validate the maps of a Sim"),
+                None => Ok(maps),
+            }
+        };
+        let done = thread::scope(|scope| {
+            let shares = shares(bound.iter().map(|(material, _)| material.category));
+            let work: Vec<_> = shares
+                .into_iter()
+                .map(|share| scope.spawn(|| run(share)))
+                .collect();
+            let done = work.into_iter().map(|work| match work.join() {
+                Ok(maps) => maps,
+                Err(panic) => std::panic::resume_unwind(panic),
+            });
+            done.collect::<Result<Vec<_>>>()
+        })?;
+        let mut maps: Vec<_> = done.into_iter().flatten().collect();
+        maps.sort_by_key(|(index, _)| *index);
+        let maps = maps.into_iter().map(|(_, map)| map);
+        let maps = maps.collect::<Result<Vec<_>>>()?;
+        Ok(Colors {
+            maps: maps.into_iter().flatten().map(Arc::new).collect(),
+            slots,
+        })
     }
 
     /// Composes one map after another. `step` sees the outcome of each and
@@ -138,7 +225,40 @@ impl Appearance {
         compositor: &Compositor,
         step: &mut dyn FnMut(Result<()>) -> Result<()>,
     ) -> Result<Colors> {
-        let mut attempt = |error| step(Err(error));
+        let (coat, tone) = self.base(vfs, &mut |error| step(Err(error)))?;
+        let (bound, slots) = self.slots()?;
+        let paint = CharacterPaint(vfs);
+        let mut skin = BTreeMap::new();
+        let mut colors = Vec::new();
+        for item in bound {
+            let color = self.color(
+                (vfs, &paint),
+                (device, queue, compositor),
+                item,
+                (tone.as_ref(), coat.as_ref()),
+                &mut skin,
+            );
+            step(match color {
+                Ok(color) => {
+                    colors.extend(color.map(Arc::new));
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            })?;
+        }
+        Ok(Colors {
+            maps: colors,
+            slots,
+        })
+    }
+
+    /// The coat and the skin tone, on which the maps are based. `attempt`
+    /// either ends the work or goes on without the one that failed.
+    fn base(
+        &self,
+        vfs: &Vfs,
+        attempt: &mut dyn FnMut(anyhow::Error) -> Result<()>,
+    ) -> Result<(Option<PreparedTexture>, Option<Tone>)> {
         let appearance = &self.character.outfit.appearance;
         let paint = CharacterPaint(vfs);
         let mut warnings = Vec::new();
@@ -163,8 +283,12 @@ impl Appearance {
         } else {
             None
         };
-        let mut skin = BTreeMap::new();
-        let mut colors = Vec::new();
+        Ok((coat, tone))
+    }
+
+    /// Each different material with its slot, and the slot of every mesh part.
+    fn slots(&self) -> Result<(Vec<Bound>, Vec<MaterialSlot>)> {
+        let mut each = Vec::new();
         let mut slots = Vec::with_capacity(self.materials.len());
         let mut bound = BTreeMap::new();
         for &material in &self.materials {
@@ -179,25 +303,9 @@ impl Appearance {
             };
             bound.insert(material, slot);
             slots.push(slot);
-            let color = self.color(
-                (vfs, &paint),
-                (device, queue, compositor),
-                (material, slot),
-                (tone.as_ref(), coat.as_ref()),
-                &mut skin,
-            );
-            step(match color {
-                Ok(color) => {
-                    colors.extend(color.map(Arc::new));
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            })?;
+            each.push((material, slot));
         }
-        Ok(Colors {
-            maps: colors,
-            slots,
-        })
+        Ok((each, slots))
     }
 
     /// The map of one material, or none if nothing covers its part.
@@ -205,16 +313,11 @@ impl Appearance {
         &self,
         (vfs, paint): (&Vfs, &CharacterPaint<'_>),
         (device, queue, compositor): (&wgpu::Device, &wgpu::Queue, &Compositor),
-        (material, slot): (Material, MaterialSlot),
+        (material, slot): Bound,
         (tone, coat): (Option<&Tone>, Option<&PreparedTexture>),
         skin: &mut BTreeMap<SkinRegion, PreparedTexture>,
     ) -> Result<Option<ComposedMaterial>> {
-        let region = match material.category {
-            2 => Some(SkinRegion::Scalp),
-            3 => Some(SkinRegion::Face),
-            4..=7 => Some(SkinRegion::Body),
-            _ => None,
-        };
+        let region = region(material.category);
         let skin_map = match region.zip(tone) {
             Some((region, tone)) => {
                 if let std::collections::btree_map::Entry::Vacant(entry) = skin.entry(region) {
@@ -277,5 +380,18 @@ impl Appearance {
             compositor.compose(device, queue, &recipe)
         };
         map.map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn materials_over_the_same_skin_stay_together_and_all_others_apart() {
+        // Body, face twice, shoes, scalp and three parts without skin.
+        let shares = super::shares([5, 3, 3, 7, 2, 1, 14, 1].into_iter());
+        assert_eq!(
+            shares,
+            [vec![0, 3], vec![1, 2], vec![4], vec![5], vec![6], vec![7]]
+        );
     }
 }

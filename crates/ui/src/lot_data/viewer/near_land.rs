@@ -114,7 +114,7 @@ impl LandJob {
             installed::roads::load_tile(&place.world, &vfs, (place.origin, place.heading), tile)
                 .context("streets")?;
         ensure_wanted(stop)?;
-        let mesh = world_mesh::load(
+        let chunk = world_mesh::load(
             &place.world,
             &ground,
             origin_y,
@@ -122,8 +122,8 @@ impl LandJob {
             WorldMeshLevels::Dense,
         )?
         .pop()
-        .and_then(|chunk| chunk.dense)
-        .context("the tile has no dense mesh")?;
+        .context("the tile has no mesh")?;
+        let mesh = chunk.dense.context("the tile has no dense mesh")?;
         let street_bytes = streets.as_ref().map_or(0, |streets| streets.bytes());
         let budget = TILE_BUDGET
             .checked_sub(mesh.buffer_bytes() + street_bytes)
@@ -177,12 +177,12 @@ impl LandJob {
         );
         land.set_world_terrain_near_detail(gpu.1, 1, place.settings.near_baked_texel_metres());
         let streets = streets
-            .map(|streets| upload_streets(gpu, preview, &streets))
+            .map(|streets| upload_streets(gpu, preview, streets))
             .transpose()?
             .and_then(|mut chunks| chunks.pop());
         Ok(LandPiece {
             bytes: mesh.buffer_bytes() + street_bytes + paint_bytes,
-            ground: WorldContextMesh::new(land, &mesh),
+            ground: WorldContextMesh::new(land, &mesh).with_rim(&mesh, chunk.rim),
             streets,
             near: false,
         })
@@ -272,6 +272,49 @@ pub(super) fn street_batches<'a>(
             chunk.batch(names(near_mask, index), visible)
         });
     around.chain(sharp)
+}
+
+/// Joins the sharp land and streets on screen to the distant land beside them.
+pub(super) fn level_land(
+    device: &wgpu::Device,
+    (land, streets): (&mut [ExteriorTerrainChunk], &mut [ExteriorTerrainChunk]),
+    near_mask: u8,
+    distant: &[WorldContextMesh],
+    near_land: Option<&mut NearLand>,
+) -> Result<()> {
+    let held = match near_land {
+        Some(near) => near.tiles.held.as_mut_slice(),
+        None => &mut [],
+    };
+    let near = |index| names(near_mask, index);
+    let sharp: Vec<_> = (land.iter().enumerate())
+        .filter(|(index, chunk)| chunk.is_sharp(near(*index)))
+        .map(|(_, chunk)| chunk.tile)
+        .chain((held.iter()).filter_map(|(tile, piece)| piece.near.then_some(*tile)))
+        .collect();
+    let tiles: Vec<_> = (land.iter().map(|chunk| chunk.tile))
+        .chain(distant.iter().filter_map(|mesh| mesh.tile))
+        .collect();
+    let around =
+        |tile| distant_neighbours(tile, |tile| tiles.contains(&tile) && !sharp.contains(&tile));
+    let chunks = land.iter_mut().chain(streets);
+    for chunk in chunks.filter(|chunk| sharp.contains(&chunk.tile)) {
+        if let Some(mesh) = &mut chunk.dense {
+            mesh.level(device, around(chunk.tile))?;
+        }
+    }
+    for (tile, piece) in held.iter_mut().filter(|(_, piece)| piece.near) {
+        let around = around(*tile);
+        piece.ground.level(device, around)?;
+        if let Some(mesh) = piece
+            .streets
+            .as_mut()
+            .and_then(|chunk| chunk.dense.as_mut())
+        {
+            mesh.level(device, around)?;
+        }
+    }
+    Ok(())
 }
 
 impl OpenLot {

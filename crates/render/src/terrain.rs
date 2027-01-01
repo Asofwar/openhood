@@ -184,6 +184,7 @@ pub fn paint(
             layers: &layers,
             vertex_masks: true,
             skin: false,
+            reduced: false,
         },
     )
 }

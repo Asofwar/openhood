@@ -165,7 +165,14 @@ mod tests {
                     *colors = vec![texture];
                 }
             }
-            Ok(LoadedAsset::new(ObjectModel { lods, radius: 2. }, 1))
+            Ok(LoadedAsset::new(
+                ObjectModel {
+                    lods,
+                    radius: 2.,
+                    fade: None,
+                },
+                1,
+            ))
         })?;
         server.register(|_, _| {
             let sequence = sequence();
