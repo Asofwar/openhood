@@ -704,12 +704,14 @@ pub(in crate::lot_data) struct GroundLamp {
 /// The part of the strength of a lamp that the ground takes.
 const GROUND_SHARE: f32 = 0.2;
 
-/// The lamps that light the ground: those of the ground floor. The game never
-/// sets a strength for windows, so they are left out.
+/// The kind of a light that reaches the ground.
+const GROUND_KIND: u32 = 11;
+
+/// The lamps that light the ground: those of their own kind on the ground floor.
 fn ground_lamps(objects: &[PlacedLights]) -> Vec<GroundLamp> {
     (objects.iter().filter(|object| object.level == 0))
         .flat_map(|object| &object.lights)
-        .filter(|entry| !matches!(entry.light.shape, LightShape::Window(..)))
+        .filter(|entry| entry.light.state.kind == GROUND_KIND)
         .map(|entry| GroundLamp {
             position: entry.light.light.position,
             color: entry.light.state.raw_color,
@@ -733,7 +735,8 @@ pub(in crate::lot_data) struct LiveLights {
     /// Game hour of that state.
     hour: f32,
     ground: Vec<GroundLamp>,
-    /// The lamps outside every lot and the dimmers they have.
+    /// The lamps outside every lot, those outdoors on other lots and the
+    /// dimmers they have.
     town: Vec<LiveLight>,
     town_dimmers: BTreeMap<u64, f32>,
     outdoors: OutdoorLights,
@@ -744,7 +747,7 @@ pub(in crate::lot_data) struct LiveLights {
 pub(in crate::lot_data) struct OutdoorLights {
     /// Those of the open lot.
     pub lights: Vec<RoomLight>,
-    /// Those outside every lot, by grid cell.
+    /// Those outside every lot and outdoors on other lots, by grid cell.
     pub town: BTreeMap<[i32; 2], Vec<RoomLight>>,
     /// Counts the changes.
     pub change: u64,
@@ -832,7 +835,7 @@ impl LiveLights {
         self.list_town(installed);
     }
 
-    /// Takes the lamps outside every lot. They light only what stands outdoors:
+    /// Takes the lamps outside every lot and outdoors on other lots. They light only what stands outdoors:
     /// the ground has their light in the maps of the world. Returns how many
     /// lights they have, or `None` while nothing changed.
     pub(in crate::lot_data) fn show_town(
@@ -1282,7 +1285,16 @@ mod tests {
             level: 1,
             ..live(23, 1.5)
         };
-        lamps.show((&[half, off, upstairs], 21.), &mut job, |_| Lookup::Missing);
+        // Only a light of kind 11 is for the ground. Lamps often have both.
+        let mut both = bulb();
+        both.lights.push(both.lights[0].clone());
+        both.lights[1].kind = 11;
+        let now = [half, off, upstairs].map(|lamp| LiveLight {
+            lite: key(2),
+            ..lamp
+        });
+        let now = [now[0], now[1], now[2], live(24, 1.5)];
+        lamps.show((&now, 21.), &mut job, |_| Lookup::Found(both.clone()));
         let lamp = GroundLamp {
             position: [0.5, 1., 0.5],
             color: [0.2, 0.4, 0.6],
