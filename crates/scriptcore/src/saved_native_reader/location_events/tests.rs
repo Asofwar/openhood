@@ -829,6 +829,60 @@ fn a_lamp_outside_the_lots_is_listed_for_lot_0_alone() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The original asks for room 0 alone, never whose lot a lamp is on.
+#[test]
+fn the_lamps_outdoors_on_the_lots_round_a_lot_are_listed() -> anyhow::Result<()> {
+    use crate::model_frame::{oh_saved_visit_near_lights_v1 as visit, LotLightV1};
+    extern "system" fn collect(context: *mut std::ffi::c_void, light: *const LotLightV1) {
+        // SAFETY: both pointers are valid during the call of `seen`.
+        #[allow(unsafe_code)]
+        let (guids, light) = unsafe { (&mut *context.cast::<Vec<u64>>(), &*light) };
+        guids.push(light.guid);
+    }
+    let seen = || {
+        let mut guids = Vec::<u64>::new();
+        let count = visit(LOT, Some(collect), (&mut guids as *mut Vec<u64>).cast());
+        assert_eq!(usize::try_from(count), Ok(guids.len()));
+        guids
+    };
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _world = mount_saved_world(Arc::new(lot_package(0., [0; 2])), None, None)?;
+    let _mounted = mount([1, 2, 3, 4, 5, 6, 7].map(lamp))?;
+    with(|reader| {
+        reader.lites = [7, 6, 5, 4, 3, 2, 1].map(|guid| (guid, LITE)).to_vec();
+        // The lot is 2 m wide. Lamp 1 stays on it and lamp 2 in the street.
+        reader.locations.insert(1, placed(LOT, 0, 0));
+        reader.locations.insert(2, SavedPlacedLocation::outside(0));
+        let others = [
+            (3, 65.9, 0, 0),
+            (4, 66.1, 0, 0),
+            (5, 3., 0, 7),
+            (6, -63.9, 2, 0),
+        ];
+        for (guid, x, level, room) in others {
+            reader.world.set_saved_position(guid, [x, 0., 1.]);
+            reader.locations.insert(guid, placed(OTHER, level, room));
+        }
+        let unknown = SavedPlacedLocation {
+            room: None,
+            ..placed(OTHER, 0, 0)
+        };
+        reader.locations.insert(7, unknown);
+    });
+    assert_eq!(seen(), [3, 6]);
+    with(|reader| reader.locations.insert(3, placed(LOT, 0, 0)));
+    assert_eq!(seen(), [6]);
+    with(|reader| reader.locations.insert(5, placed(OTHER, 0, 0)));
+    assert_eq!(seen(), [5, 6], "it was carried out of its room");
+    // An object that only has occluders lights nothing there.
+    with(|reader| {
+        reader.shining.get_mut().insert(LITE, false);
+        reader.near_lites = None;
+    });
+    assert!(seen().is_empty());
+    Ok(())
+}
+
 /// Without it the rooms of a loaded save would stay dark.
 #[test]
 fn the_light_resource_of_a_saved_lamp_comes_from_its_placement() -> anyhow::Result<()> {
