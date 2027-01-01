@@ -52,6 +52,15 @@ impl From<&ActiveClip> for Part {
 }
 
 impl Part {
+    /// Of a clip whose last pose stays.
+    pub(super) fn still(mirrored: bool) -> Self {
+        Self {
+            mirrored,
+            holds_pose: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn mirrored(&self) -> bool {
         self.mirrored
     }
