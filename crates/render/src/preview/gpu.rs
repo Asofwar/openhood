@@ -306,10 +306,10 @@ impl GpuMesh {
         self.replace_ground_cells(device, mesh)?;
         // The base texture already carries world ground. Keep live world
         // sampling when available, but drop every authored local layer.
-        self.terrain_paint = self.terrain_paint.take().and_then(|mut paint| {
-            paint.binding = paint.world_only()?.binding;
-            Some(paint)
-        });
+        self.terrain_paint = self
+            .terrain_paint
+            .take()
+            .and_then(|mut paint| paint.clear_local_layers().then_some(paint));
         Ok(())
     }
 
@@ -980,7 +980,7 @@ pub struct PreviewRenderer {
     sea_layout: BindGroupLayout,
     pool_layout: BindGroupLayout,
     rain_rings: rain_rings::RainRings,
-    world_only_parameters: Buffer,
+    world_only_parameters: terrain_paint::WorldOnlyParameters,
     far_tile_parameters: Buffer,
     sampler: Sampler,
     bloom_sampler: Sampler,
@@ -1194,11 +1194,7 @@ impl PreviewRenderer {
             sea_layout: sea::layout(device),
             pool_layout: scene::pool_layout(device),
             rain_rings: rain_rings::RainRings::new(device, queue),
-            world_only_parameters: device.create_buffer_init(&util::BufferInitDescriptor {
-                label: Some("World-only terrain paint parameters"),
-                contents: bytemuck::bytes_of(&[0.0f32; 4]),
-                usage: BufferUsages::UNIFORM,
-            }),
+            world_only_parameters: terrain_paint::WorldOnlyParameters::new(device),
             far_tile_parameters: device.create_buffer_init(&util::BufferInitDescriptor {
                 label: Some("Direct far terrain tile mode"),
                 contents: bytemuck::bytes_of(&[0.0f32, 0., 0., 1.]),
