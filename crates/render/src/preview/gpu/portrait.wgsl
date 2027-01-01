@@ -27,6 +27,19 @@ fn portrait_source(token: u32, temp: vec4<f32>, coord: vec4<f32>) -> vec4<f32> {
     return select(reordered, -reordered, (token & 0x01000000u) != 0u);
 }
 
+// The ordinary surface with the warm tint of a studio on bare skin.
+@fragment
+fn warm_skin(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let base = sample_object_color(input);
+    var covered = 1.;
+    if portrait.noise.x != 0. {
+        covered = textureSampleLevel(portrait_pattern, diffuse_sampler, input.uv, 0.).r;
+    }
+    let color = base.rgb * mix(vec3(1.12, 0.96, 0.92), vec3(1.), covered);
+    let light = normalize(vec3(0.45, 0.82, 0.55));
+    return shade_material(input, vec4(color, base.a), front, light, 1., 1.);
+}
+
 @fragment
 fn portrait_surface(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let base = sample_diffuse(input);
