@@ -1398,6 +1398,15 @@ fn draw_batches_with_casters(
                 {
                     pass.set_pipeline(pipeline);
                     Some(&pipelines.regular)
+                } else if let Some((light, pipeline)) = batch
+                    .mesh
+                    .street_light
+                    .as_ref()
+                    .zip(pipelines.street.as_ref())
+                {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(3, &light.binding, &[]);
+                    Some(&pipelines.regular)
                 } else {
                     None
                 }

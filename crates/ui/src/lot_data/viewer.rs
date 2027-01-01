@@ -18,12 +18,13 @@ use oh_dbpf::Tgi;
 use oh_render::{
     character_material::Compositor,
     preview::{
-        wgpu, CameraView, CaptureLight, GammaCurve, GpuImage, GpuMesh, MirrorMode, ObjectLamp,
-        PendingSceneTiming, PrecipitationDraw, PreparedMesh, PreparedTexture, PreviewRenderer,
-        RenderTarget, SceneBatches, SceneLight, SceneMirror, SceneProbe, SceneRenderer,
-        SeaMaterialSource, SeaProfile, SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer,
-        TerrainShadowCamera, TerrainShadowFrame, Vertex, ViewFrustum, WorldFarTerrainSource,
-        WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
+        wgpu, CameraView, CaptureLight, GammaCurve, GpuFarTerrainAtlas, GpuImage, GpuMesh,
+        MirrorMode, ObjectLamp, PendingSceneTiming, PrecipitationDraw, PreparedMesh,
+        PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneMirror,
+        SceneProbe, SceneRenderer, SeaMaterialSource, SeaProfile, SkyGradient, StaticBatch,
+        TerrainFog, TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame, Vertex,
+        ViewFrustum, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
+        WorldTerrainNormalMaps, WorldTerrainPaint,
     },
     terrain::{self, Paint},
 };
@@ -132,6 +133,7 @@ struct NeighborhoodPlan {
 }
 
 struct DistantWorldContext {
+    atlas: GpuFarTerrainAtlas,
     terrain: Vec<WorldContextMesh>,
     neighbors: Vec<WorldContextMesh>,
     issues: Vec<String>,
@@ -1498,6 +1500,7 @@ fn prepare_open_lot(
                         assets.vfs(),
                         source,
                         (levels, overlap),
+                        (&terrain, &context.atlas),
                         remaining,
                     ) {
                         Ok(Some((chunks, bytes))) => {
@@ -1915,6 +1918,7 @@ fn prepare_distant_world(
     let remaining_bytes = neighbors.remaining_bytes;
     let neighbors = upload_neighborhood_lods(gpu, preview, neighbors, true, &mut issues)?;
     Ok(DistantWorldContext {
+        atlas,
         terrain,
         neighbors,
         issues,
@@ -2001,6 +2005,7 @@ fn prepare_streets(
     vfs: &Vfs,
     source: NeighborhoodSource<'_>,
     close: (WorldMeshLevels, &[[u32; 2]]),
+    (lot, atlas): (&GpuMesh, &GpuFarTerrainAtlas),
     budget: usize,
 ) -> Result<Option<(Vec<ExteriorTerrainChunk>, usize)>> {
     let place = (source.origin, source.heading);
@@ -2012,7 +2017,14 @@ fn prepare_streets(
         bytes <= budget,
         "streets exceed the remaining world context budget"
     );
-    let chunks = upload_streets((device, queue), preview, streets)?;
+    // The ground of the lot knows the lamps of now, the atlas those of the world file.
+    let light = |mesh: &mut GpuMesh, tile| {
+        if !(close.1.contains(&tile) && mesh.light_street_by(lot)) {
+            preview.light_street_by_far_tile(device, mesh, atlas, tile)?;
+        }
+        Ok(())
+    };
+    let chunks = upload_streets((device, queue), preview, streets, light)?;
     Ok(Some((chunks, bytes)))
 }
 
@@ -2020,19 +2032,25 @@ fn upload_streets(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
     streets: installed::roads::PreparedRoads,
+    light: impl Fn(&mut GpuMesh, [u32; 2]) -> Result<()>,
 ) -> Result<Vec<ExteriorTerrainChunk>> {
     let materials = preview.upload_images(device, queue, &streets.textures);
     let assignments: Vec<_> = (0..streets.textures.len()).map(Some).collect();
-    let upload = |prepared: &PreparedMesh| -> Result<WorldContextMesh> {
-        let mesh = preview.upload(device, prepared, &materials, &assignments)?;
+    let upload = |prepared: &PreparedMesh, tile| -> Result<WorldContextMesh> {
+        let mut mesh = preview.upload(device, prepared, &materials, &assignments)?;
+        light(&mut mesh, tile)?;
         Ok(WorldContextMesh::new(mesh, prepared))
     };
     (streets.chunks.into_iter())
         .map(|chunk| {
-            let sharp = |mesh| Ok::<_, anyhow::Error>(upload(mesh)?.with_rim(mesh, chunk.rim));
+            let tile = chunk.tile;
+            let sharp =
+                |mesh| Ok::<_, anyhow::Error>(upload(mesh, tile)?.with_rim(mesh, chunk.rim));
             Ok(ExteriorTerrainChunk {
-                tile: chunk.tile,
-                sparse: chunk.sparse.as_ref().map(upload).transpose()?,
+                tile,
+                sparse: (chunk.sparse.as_ref())
+                    .map(|mesh| upload(mesh, tile))
+                    .transpose()?,
                 dense: chunk.dense.as_ref().map(sharp).transpose()?,
             })
         })
