@@ -579,11 +579,19 @@ impl LotLightingJob {
         self.levels.iter().map(|job| &job.input)
     }
 
-    /// The lights outdoors, of all levels.
-    pub fn outdoor_lights(&self) -> impl Iterator<Item = &RoomLight> {
-        self.inputs()
-            .filter_map(|input| input.lights.get(&0))
-            .flatten()
+    /// The lights outdoors that `list` finds on each level, windows with the
+    /// daylight of now.
+    pub fn outdoor_lights(
+        &self,
+        list: impl FnMut(&LevelInput) -> Vec<RoomLight>,
+    ) -> Vec<RoomLight> {
+        let mut lights: Vec<_> = self.inputs().flat_map(list).collect();
+        if let Some(daylight) = self.daylight {
+            for light in &mut lights {
+                set_daylight(light, daylight);
+            }
+        }
+        lights
     }
 
     /// Number of solved levels; level indices run `0..level_count()`.

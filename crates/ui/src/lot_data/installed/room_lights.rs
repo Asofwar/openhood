@@ -15,8 +15,8 @@ use oh_vfs::Vfs;
 use oh_world::lot_lighting::{LightShape, RigLight, RoomLight};
 use oh_world::lot_lighting_job::{LevelInput, LotLightingJob};
 use oh_world::lot_lighting_lights::{
-    applied_dimmer, fill_level, object_lights, object_occluders, pose_frame, BuildReport, Frame,
-    LightObject, LightingSun, PlacedLights,
+    applied_dimmer, fill_level, object_lights, object_occluders, outdoor_lights, pose_frame,
+    BuildReport, Frame, LightObject, LightingSun, PlacedLights,
 };
 
 /// What the Lighting component of a placed object stores.
@@ -845,7 +845,8 @@ impl LiveLights {
         let rooms = job.relist(|level| {
             fill_level(level, &self.sunny, &placed, &sun);
         });
-        let outdoors: Vec<_> = job.outdoor_lights().copied().collect();
+        let outdoors =
+            job.outdoor_lights(|level| outdoor_lights(level, &self.sunny, &placed, &sun));
         if self.outdoors.lights != outdoors {
             self.outdoors.lights = outdoors;
             self.outdoors.change += 1;
@@ -1208,6 +1209,30 @@ mod tests {
             strength: 0.1,
         };
         assert_eq!(lamps.ground(), [lamp]);
+    }
+
+    #[test]
+    fn objects_outdoors_take_each_light_of_the_street_once() {
+        let (mut job, mut lamps) = open_lot();
+        // The second resource has a light of kind 3 and one of kind 11.
+        let mut pair = bulb();
+        pair.lights.push(pair.lights[0].clone());
+        pair.lights[1].kind = 11;
+        let both = LiveLight {
+            lite: key(2),
+            ..live(23, 6.)
+        };
+        let hidden = LiveLight {
+            visible: false,
+            ..live(24, 7.)
+        };
+        let now = [live(21, 0.5), live(22, 5.), both, hidden];
+        lamps.show((&now, 21.), &mut job, |_| Lookup::Found(pair.clone()));
+        let lights = lamps.outdoors().lights.iter();
+        let found: Vec<_> = lights
+            .map(|light| (light.state.owner, light.state.kind))
+            .collect();
+        assert_eq!(found, [(Some(22), 3), (Some(23), 3), (Some(23), 11)]);
     }
 
     #[test]

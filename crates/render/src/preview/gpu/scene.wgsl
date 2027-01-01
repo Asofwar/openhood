@@ -142,8 +142,6 @@ var<private> cutout: f32 = 0.3;
 // Minus one in the mirrored views of a reflection capture.
 var<private> winding: f32 = 1.0;
 
-// Lights a main-pass surface with the exterior rig once the diffuse probe exists:
-// probe ambient plus the authored sun color times the cosine term.
 // The lamps that the lot chose for this object. Each lights the sides that face it.
 fn lamp_light(lamps: vec2<f32>, normal: vec3<f32>) -> vec3<f32> {
     var light = vec3(0.0);
@@ -155,6 +153,8 @@ fn lamp_light(lamps: vec2<f32>, normal: vec3<f32>) -> vec3<f32> {
     return light;
 }
 
+// Lights a main-pass surface with the exterior rig once the diffuse probe exists:
+// probe ambient plus the authored sun color times the cosine term.
 fn shade_exterior_material(
     input: VertexOutput, color: vec4<f32>, front: bool, visibility: f32,
     direct_subtraction: vec3<f32>,
