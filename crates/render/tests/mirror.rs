@@ -4,9 +4,12 @@ use glam::Vec3;
 use oh_formats::rcol::{Mesh, MeshPart};
 use oh_render::preview::{
     mirror_view, prepare_mesh, wgpu, CameraView, CascadeSettings, GammaCurve, GlassSight, GpuMesh,
-    MirrorGlass, PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget,
-    SceneBatches, SceneEffects, SceneLight, SceneMirror, SceneRenderer, StaticBatch,
+    MirrorGlass, ParticleBlend, ParticlePass, ParticleSprite, PixelLayout, PreparedCube,
+    PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneEffects, SceneLight,
+    SceneMirror, SceneRenderer, StaticBatch,
 };
+
+use std::collections::BTreeMap;
 
 const SIDE: u32 = 8;
 
@@ -45,6 +48,8 @@ fn room() -> Mesh {
 
 type Row = Vec<[u8; 4]>;
 
+const SPRITE: (u32, u32, u64) = (0, 0, 1);
+
 const GLASS: MirrorGlass = MirrorGlass {
     center: Vec3::ZERO,
     normal: Vec3::Z,
@@ -74,7 +79,18 @@ fn upload_room(
 /// and what one sees that looks straight at the wall from the glass. The first
 /// piece of `glass` takes the picture that all of them need.
 fn middle_rows(curve: Option<f32>, glass: &[(MirrorGlass, f32)]) -> Result<[Row; 2]> {
-    let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    rows_with_sprite(curve, glass, None)
+}
+
+fn rows_with_sprite(
+    curve: Option<f32>,
+    glass: &[(MirrorGlass, f32)],
+    sprite: Option<&dyn Fn() -> ParticleSprite>,
+) -> Result<[Row; 2]> {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    // `WGPU_BACKEND` chooses the driver path, as in the game.
+    descriptor.backends = wgpu::Backends::from_env().unwrap_or(descriptor.backends);
+    let gpu = wgpu::Instance::new(descriptor);
     let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -103,11 +119,13 @@ fn middle_rows(curve: Option<f32>, glass: &[(MirrorGlass, f32)]) -> Result<[Row;
         shadows: false,
         ..Default::default()
     };
-    let draw = |target: &RenderTarget, camera: &CameraView, mirrors: &[SceneMirror<'_>]| {
-        let effects = SceneEffects {
-            mirrors,
-            ..Default::default()
-        };
+    let sprites: Vec<_> = sprite.iter().map(|sprite| sprite()).collect();
+    let images = BTreeMap::from([(SPRITE, texel([255; 4]))]);
+    let [mut particles, mut direct_particles] = [(); 2].map(|()| ParticlePass::new(&device));
+    particles.prepare(&device, &queue, &camera, &sprites, &images)?;
+    direct_particles.prepare(&device, &queue, &direct_camera, &sprites, &images)?;
+    particles.keep_for_mirrors(sprites);
+    let draw = |target: &RenderTarget, camera: &CameraView, effects: SceneEffects<'_>| {
         renderer.draw_with_effects(
             (&device, &queue),
             &preview,
@@ -119,7 +137,12 @@ fn middle_rows(curve: Option<f32>, glass: &[(MirrorGlass, f32)]) -> Result<[Row;
     };
     let pieces: Vec<_> = glass.iter().map(|(glass, _)| *glass).collect();
     let reflected = mirror_view(&camera, &pieces, 15.).context("the glass is seen")?;
-    draw(&picture, &reflected, &[])?;
+    let sprites = particles.reflected(&device, &reflected)?;
+    let effects = SceneEffects {
+        reflected_particles: sprites.as_ref(),
+        ..Default::default()
+    };
+    draw(&picture, &reflected, effects)?;
     let mirrors: Vec<_> = glass
         .iter()
         .map(|&(glass, probe_share)| SceneMirror {
@@ -128,8 +151,17 @@ fn middle_rows(curve: Option<f32>, glass: &[(MirrorGlass, f32)]) -> Result<[Row;
             probe_share,
         })
         .collect();
-    draw(&target, &camera, &mirrors)?;
-    draw(&direct, &direct_camera, &[])?;
+    let effects = SceneEffects {
+        mirrors: &mirrors,
+        particles: Some(&particles),
+        ..Default::default()
+    };
+    draw(&target, &camera, effects)?;
+    let effects = SceneEffects {
+        particles: Some(&direct_particles),
+        ..Default::default()
+    };
+    draw(&direct, &direct_camera, effects)?;
     if let Some(error) = pollster::block_on(scope.pop()) {
         anyhow::bail!("{error}");
     }
@@ -197,6 +229,42 @@ fn a_mirror_shows_what_stands_behind_the_camera() -> Result<()> {
     Ok(())
 }
 
+/// A sprite hangs behind the camera, before the empty side of the room.
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn a_mirror_shows_the_sprites_behind_the_camera() -> Result<()> {
+    let sprite = |reflected| {
+        move || ParticleSprite {
+            reflected,
+            key: SPRITE,
+            batch_id: -1,
+            position: [-5., 0., 5.],
+            size: [8.; 2],
+            rotation: 0.,
+            velocity_basis: None,
+            uv: [0., 0., 1., 1.],
+            color: [0.1, 0.2, 0.9, 1.],
+            light: None,
+            blend: ParticleBlend::Alpha,
+            ribbon: None,
+        }
+    };
+    for curve in [None, Some(1.)] {
+        let glass = [(GLASS, 0.)];
+        let [plain, _] = middle_rows(curve, &glass)?;
+        let [row, direct] = rows_with_sprite(curve, &glass, Some(&sprite(true)))?;
+        let (seen, straight) = (row[0], direct[SIDE as usize - 1]);
+        assert!(seen[2] > 200 && seen[0] < 120, "{row:?}");
+        let same = seen.iter().zip(straight).all(|(a, b)| a.abs_diff(b) <= 2);
+        assert!(same, "{curve:?}: glass {row:?}, direct {direct:?}");
+        // The wall beside it stays.
+        assert_eq!(row[SIDE as usize - 1], plain[SIDE as usize - 1]);
+        let [left_out, _] = rows_with_sprite(curve, &glass, Some(&sprite(false)))?;
+        assert_eq!(left_out, plain);
+    }
+    Ok(())
+}
+
 /// Two pieces of glass in one plane share a picture, and each of them has its
 /// own share of the probe. The rest of the plane keeps the probe.
 #[test]
@@ -223,7 +291,10 @@ fn each_piece_of_glass_shows_its_own_part_of_the_picture() -> Result<()> {
 #[test]
 #[ignore = "requires a local wgpu adapter"]
 fn glass_behind_a_wall_is_hidden() -> Result<()> {
-    let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    // `WGPU_BACKEND` chooses the driver path, as in the game.
+    descriptor.backends = wgpu::Backends::from_env().unwrap_or(descriptor.backends);
+    let gpu = wgpu::Instance::new(descriptor);
     let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);

@@ -1379,3 +1379,37 @@ fn a_loop_whose_object_returns_during_its_fade_sounds_again_only_after_the_next_
     sounds.reactivate(1);
     assert_eq!(sounds.pending(1).collect::<Vec<_>>(), [(id, "loop")]);
 }
+
+#[test]
+fn a_sound_waiting_for_its_samples_is_active_and_ends_with_any_stop() {
+    let clip = ResidentPcm::new(Arc::from([0.5; 4]), 48_000, None).unwrap();
+    for stop in 0..4 {
+        let mut sounds = ObjectSounds::default();
+        let id = sounds.reserve_event(7, "slow", true);
+        sounds.set_groups(Some(7), id, vec![77]);
+        assert!(sounds.await_samples(id));
+        // It is neither asked for again nor played before the samples came.
+        assert!(sounds.is_active(id) && sounds.pending(7).next().is_none());
+        assert!(!sounds.play_resident(7, id, clip.clone(), 1.));
+        sounds.advance_frames(48_000);
+        sounds.process_completions();
+        assert!(sounds.take_finished().is_empty());
+        match stop {
+            0 => assert!(sounds.stop(7, id)),
+            1 => sounds.stop_all(7),
+            2 => sounds.stop_group(77, false),
+            _ => sounds.stop_group(77, true),
+        }
+        sounds.process_completions();
+        assert_eq!(sounds.take_finished(), [(id, Some(7))]);
+        assert!(!sounds.is_active(id) && !sounds.end_await(id));
+    }
+    let mut sounds = ObjectSounds::default();
+    let id = sounds.reserve_global("slow");
+    assert!(!sounds.end_await(id));
+    assert!(sounds.await_samples(id) && !sounds.await_samples(id));
+    assert!(sounds.end_await(id) && sounds.play_global(id, clip, 1.));
+    sounds.advance_frames(4);
+    sounds.process_completions();
+    assert_eq!(sounds.take_finished(), [(id, None)]);
+}

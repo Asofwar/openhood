@@ -3,9 +3,9 @@ mod support;
 use anyhow::{Context, Result};
 use oh_render::{
     preview::{
-        wgpu, CameraView, CascadeSettings, ParticleBlend, ParticlePass, ParticleSprite,
-        ParticleVelocityBasis, PixelLayout, PreparedTexture, PreviewRenderer, RenderTarget,
-        SceneBatches, SceneLight, SceneRenderer, StaticBatch,
+        wgpu, CameraView, CascadeSettings, ParticleAlign, ParticleBlend, ParticlePass,
+        ParticleSprite, ParticleVelocityBasis, PixelLayout, PreparedTexture, PreviewRenderer,
+        RenderTarget, SceneBatches, SceneLight, SceneRenderer, StaticBatch,
     },
     terrain::TerrainGrid,
 };
@@ -74,6 +74,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
         let sprites: Vec<_> = heights
             .iter()
             .map(|&height| ParticleSprite {
+                reflected: true,
                 key,
                 batch_id: -1,
                 blend: ParticleBlend::Additive,
@@ -174,6 +175,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
     let waterfall_images = BTreeMap::from([(key, texture)]);
     let mut silhouette = |speed| -> Result<(usize, usize)> {
         let sprite = ParticleSprite {
+            reflected: true,
             key,
             batch_id: -1,
             blend: ParticleBlend::Additive,
@@ -183,6 +185,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
             rotation: 0.,
             light: None,
             velocity_basis: Some(ParticleVelocityBasis {
+                align: ParticleAlign::Fixed,
                 axes: [[1., 0., 0.], [0., 0., 1.]],
                 velocity: [speed, 0., 0.],
                 stretch: emitter.velocity_stretch,
@@ -241,6 +244,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
     )]);
     let mixed = |strip_first: bool, particles: &mut ParticlePass| -> Result<[u8; 4]> {
         let marker = ParticleSprite {
+            reflected: true,
             key: (0, 0, 1),
             batch_id: -1,
             position: [2., 0.5, 2.],
@@ -254,6 +258,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
             ribbon: None,
         };
         let strip = ParticleSprite {
+            reflected: true,
             key: marker.key,
             batch_id: marker.batch_id,
             position: marker.position,

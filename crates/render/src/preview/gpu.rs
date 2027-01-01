@@ -35,12 +35,12 @@ pub use samples::supported_samples;
 use samples::SampledDevice;
 pub use scene::{
     mirror_view, BurntFloor, BurntMaterial, BurntVertex, CaptureLight, GhostFrame, GhostMaterial,
-    GhostSurface, GlassSight, IndicatorDraw, MirrorGlass, ObjectLamp, OccultSurface, ParticleBlend,
-    ParticleFluid, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
+    GhostSurface, GlassSight, IndicatorDraw, MirrorGlass, ObjectLamp, OccultSurface, ParticleAlign,
+    ParticleBlend, ParticleFluid, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
     ParticleVelocityBasis, PendingSceneTiming, PlantDraw, PlantInstances, PlantMesh, PlantPart,
-    PlantVertex, PoolMaterial, PoolMaterialSource, PreparedTerrainShadow, SceneBatches,
-    SceneEffects, SceneInstances, SceneLight, SceneMirror, SceneProbe, SceneRenderer, SceneTimes,
-    SkyMaterialSource, StaticBatch, TerrainShadowFrame, MAX_OBJECT_LAMPS,
+    PlantVertex, PoolMaterial, PoolMaterialSource, PreparedTerrainShadow, ReflectedParticles,
+    SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneMirror, SceneProbe, SceneRenderer,
+    SceneTimes, SkyMaterialSource, StaticBatch, TerrainShadowFrame, MAX_OBJECT_LAMPS,
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};

@@ -286,12 +286,14 @@ fn check_pick_masks(
         ))
     };
     let mask = |key, height, alpha, uv| ParticleSprite {
+        reflected: true,
         key,
         batch_id: -1,
         position: [2., height, 2.],
         size: [0.5; 2],
         rotation: 0.25,
         velocity_basis: Some(oh_render::preview::ParticleVelocityBasis {
+            align: oh_render::preview::ParticleAlign::Fixed,
             axes: [[-1., 0., 0.], [0., 0., 1.]],
             velocity: [0.; 3],
             stretch: 0.,
