@@ -184,6 +184,7 @@ pub(crate) fn shutdown_world() {
 
 /// One layer update of `seconds` after the sound clock advanced.
 pub(super) fn update(reader: &mut Reader, seconds: f32) {
+    let camera = super::camera::shown(reader);
     let Some(world) = reader.ambience.as_mut() else {
         return;
     };
@@ -211,10 +212,10 @@ pub(super) fn update(reader: &mut Reader, seconds: f32) {
         .ambience
         .set_input("isfullmoon", crate::ambient_world::full_moon(phase));
 
-    let Some(camera) = reader.applied_camera else {
+    let Some(camera) = camera else {
         return;
     };
-    // Only the main game camera is driven by the scripts here.
+    // Only the main game camera is heard here, also while the player moves it.
     let view = View {
         eye: camera.eye,
         target: camera.target,
@@ -950,6 +951,34 @@ mod tests {
         near(look([13., 14., 50.], &[house]), 20., 7.);
         assert_eq!(look([13., 15.5, 50.], &[]), None);
         assert_eq!(look([13., 15., 50.], &[]), None);
+    }
+
+    #[test]
+    fn the_surroundings_are_heard_from_the_view_of_the_player() -> anyhow::Result<()> {
+        use crate::saved_camera::SavedCameraView;
+        use crate::saved_native_reader::{camera, SavedNativeReader, TEST_WORLD};
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = oh_world::native_objects::NativeObjects::from_saved([])?;
+        let _mount =
+            SavedNativeReader::mount(world, [], vec![], 13, vec![], Default::default(), None)?;
+        super::start(None, None, 0);
+        let heard_from = || {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            update(reader, 0.);
+            let scene = reader.ambience.as_ref().unwrap().scene.as_ref();
+            scene.map(|scene| (scene.view.eye, scene.view.target))
+        };
+        camera::set_position_and_target([0., 9., 8.], [0.; 3]);
+        assert_eq!(heard_from(), Some(([0., 9., 8.], [0.; 3])));
+        let (eye, target) = ([500., 9., 8.], [500., 0., 0.]);
+        camera::tests::publish(Some(SavedCameraView { eye, target }));
+        assert_eq!(heard_from(), Some((eye, target)));
+        camera::tests::publish(None);
+        assert_eq!(heard_from(), Some(([0., 9., 8.], [0.; 3])));
+        Ok(())
     }
 
     #[test]

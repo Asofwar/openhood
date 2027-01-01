@@ -761,6 +761,11 @@ impl Scene {
     }
 
     #[cfg(test)]
+    pub(super) fn eye(&self) -> Option<[f32; 3]> {
+        self.view.map(|view| view.eye)
+    }
+
+    #[cfg(test)]
     pub(super) fn advance(
         &mut self,
         seconds: impl Into<FrameSeconds>,

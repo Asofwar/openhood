@@ -150,7 +150,7 @@ impl OpenLot {
         let weather = std::mem::take(&mut self.weather);
         let wall = self.wall_cutaway_focus.take();
         self.objects.show_for_picture();
-        let start = Instant::now();
+        let mut wait = PictureWait::new(Instant::now());
         let result = (|| loop {
             if !self.interior_lightmaps_ready() {
                 self.advance_lot_lighting(camera, options)?;
@@ -158,13 +158,9 @@ impl OpenLot {
             }
             let pass = (options, ScenePass::Photograph);
             let (status, _) = self.draw_view(gpu, preview, renderer, target, camera, pass)?;
-            if status.settled() && self.interior_lightmaps_ready() {
+            if wait.is_over(&status, self.interior_lightmaps_ready(), Instant::now())? {
                 return Ok(());
             }
-            ensure!(
-                start.elapsed() < SNAPSHOT_DEADLINE,
-                "lot thumbnail asset deadline exceeded"
-            );
             gpu.0.poll(wgpu::PollType::wait_indefinitely())?;
         })();
         self.wall_cutaway_focus = wall;
@@ -177,6 +173,53 @@ impl OpenLot {
 }
 
 const SNAPSHOT_DEADLINE: Duration = Duration::from_secs(60);
+/// Our own limit: how long the original waits for memory is unknown.
+const MEMORY_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Decides which frame of a lot becomes its picture.
+pub struct PictureWait {
+    start: Instant,
+    /// When everything but the objects without memory was drawn.
+    memory: Option<Instant>,
+}
+
+impl PictureWait {
+    pub fn new(start: Instant) -> Self {
+        Self {
+            start,
+            memory: None,
+        }
+    }
+
+    /// Whether the frame drawn last is the picture. An object that found no
+    /// room in the memory holds it up for a short time only, a missing one never.
+    pub fn is_over(&mut self, status: &LotFrameStatus, lit: bool, now: Instant) -> Result<bool> {
+        if status.settled() && lit {
+            if status.waiting_for_memory == 0 {
+                return Ok(true);
+            }
+            self.memory.get_or_insert(now);
+        }
+        if let Some(since) = self.memory {
+            // From here on the picture can be taken: it must not fail any more.
+            let over = now.duration_since(since) >= MEMORY_DEADLINE;
+            if over {
+                eprintln!(
+                    "lot thumbnail: {} objects still wait for memory and {} still load after {} s, the picture is taken without them",
+                    status.waiting_for_memory,
+                    status.loading,
+                    MEMORY_DEADLINE.as_secs()
+                );
+            }
+            return Ok(over);
+        }
+        ensure!(
+            now.duration_since(self.start) < SNAPSHOT_DEADLINE,
+            "lot thumbnail asset deadline exceeded"
+        );
+        Ok(false)
+    }
+}
 
 #[test]
 fn a_distant_photo_preserves_the_terrain_shadow_anchor_for_the_next_live_frame() -> Result<()> {
@@ -196,4 +239,136 @@ fn a_distant_photo_preserves_the_terrain_shadow_anchor_for_the_next_live_frame()
     assert_ne!(projection(&ScenePass::Photograph, 20.)?, original);
     assert_eq!(projection(&live, 0.5)?, original);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_assets::{AssetState, Handle, LoadedAsset};
+
+    #[test]
+    fn a_picture_waits_shortly_for_memory_and_never_for_a_missing_model() -> Result<()> {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs_f32(seconds);
+        let missing = LotFrameStatus {
+            detail_load_failures: 1,
+            ..Default::default()
+        };
+        assert!(PictureWait::new(start).is_over(&missing, true, start)?);
+
+        let loading = LotFrameStatus {
+            loading: 1,
+            ..Default::default()
+        };
+        let refused = LotFrameStatus {
+            waiting_for_memory: 1,
+            ..Default::default()
+        };
+        // Room was found: the picture comes as soon as the object is drawn.
+        let mut wait = PictureWait::new(start);
+        assert!(!wait.is_over(&refused, false, at(1.))?);
+        assert!(!wait.is_over(&refused, true, at(10.))?);
+        assert!(!wait.is_over(&loading, true, at(10.5))?);
+        assert!(wait.is_over(&missing, true, at(11.))?);
+
+        // No room in time: the picture comes without the object, not an error,
+        // even if the first wait was long or the object began to load.
+        for late in [&refused, &loading] {
+            let mut wait = PictureWait::new(start);
+            assert!(!wait.is_over(&refused, true, at(59.))?);
+            assert!(!wait.is_over(late, true, at(60.5))?);
+            assert!(wait.is_over(late, true, at(61.))?);
+        }
+        let mut wait = PictureWait::new(start);
+        assert!(!wait.is_over(&loading, true, at(59.))?);
+        assert!(wait.is_over(&loading, true, at(60.)).is_err());
+        Ok(())
+    }
+
+    /// Takes nearly the whole memory of a lot.
+    struct Filler;
+
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_picture_shows_the_objects_that_waited_for_memory() -> Result<()> {
+        const LIMIT: usize = 32 << 20;
+        const SIZE: [u32; 2] = [192, 128];
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        if cfg!(windows) {
+            descriptor.backends = wgpu::Backends::DX12;
+        }
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let gpu = (&device, &queue);
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, Default::default())?;
+        // Takes the picture after `fill` had its turn with the memory.
+        let picture = |fill: &dyn Fn(Handle<Filler>)| -> Result<(Vec<u8>, Duration)> {
+            let mut lot = open_lot(demo::PRESET, &[], 0, LIMIT, gpu, &preview)?;
+            lot.assets
+                .register(|_, _| Ok(LoadedAsset::new(Filler, LIMIT - 64)))?;
+            let filler = lot.assets.load::<Filler>(Tgi {
+                type_id: 0,
+                group: 0,
+                instance: 0,
+            });
+            while matches!(filler.state(), AssetState::Loading) {
+                std::thread::yield_now();
+            }
+            ensure!(matches!(filler.state(), AssetState::Ready(_)), "no filler");
+            fill(filler);
+            let target = RenderTarget::new(&device, SIZE);
+            let camera = lot.start.view(SIZE)?;
+            let options = LotFrameOptions {
+                view: BuildingView::Exterior,
+                roofs: RoofVisibility::Hidden,
+                light: SceneLight::default(),
+            };
+            let start = Instant::now();
+            lot.draw_snapshot(gpu, &preview, &renderer, &target, &camera, &options)?;
+            let elapsed = start.elapsed();
+
+            let pixels = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lot picture readback"),
+                size: (4 * SIZE[0] * SIZE[1]).into(),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                target.color.texture().as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &pixels,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        bytes_per_row: Some(4 * SIZE[0]),
+                        ..Default::default()
+                    },
+                },
+                target.color.texture().size(),
+            );
+            encoder.map_buffer_on_submit(&pixels, wgpu::MapMode::Read, .., |read| read.unwrap());
+            queue.submit([encoder.finish()]);
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            let pixels = pixels.slice(..).get_mapped_range()?.to_vec();
+            Ok((pixels, elapsed))
+        };
+
+        // The demo always misses one model: that alone holds nothing up.
+        let (whole, elapsed) = picture(&drop)?;
+        assert!(elapsed < MEMORY_DEADLINE, "{elapsed:?}");
+        let (freed, freed_after) = picture(&|filler| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(filler);
+            });
+        })?;
+        let held = std::cell::RefCell::new(None);
+        let (full, full_after) = picture(&|filler| *held.borrow_mut() = Some(filler))?;
+        eprintln!("whole {elapsed:?}, freed {freed_after:?}, full {full_after:?}");
+        assert!(full_after >= MEMORY_DEADLINE, "{full_after:?}");
+        assert!(full != whole, "the full memory changed nothing");
+        assert!(freed == whole, "an object is absent from the picture");
+        Ok(())
+    }
 }

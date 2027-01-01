@@ -1,4 +1,4 @@
-//! Read the installed profile once. Saving writes the next startup profile.
+//! Read the saved options once. Saving writes the next startup profile.
 //! Applying publishes a snapshot for runtime consumers independently of save.
 use std::{
     collections::BTreeMap,
@@ -11,20 +11,11 @@ use std::{
 pub(crate) mod telemetry;
 
 pub(super) fn directory() -> Option<PathBuf> {
-    Some(
-        PathBuf::from(std::env::var_os("OPENHOOD_BOOT_SCRATCH").filter(|s| !s.is_empty())?)
-            .join("device"),
-    )
+    oh_assets::camera_profile::device_folder()
 }
 
 fn load() -> Option<Arc<str>> {
-    let data = directory()
-        .and_then(|d| fs::read(d.join("Options.ini")).ok())
-        .or_else(|| {
-            let root = std::env::var_os("OPENHOOD_USER_DIR").filter(|dir| !dir.is_empty())?;
-            fs::read(PathBuf::from(root).join("Options.ini")).ok()
-        })?;
-    Some(Arc::from(String::from_utf8_lossy(&data).as_ref()))
+    oh_assets::camera_profile::saved_options().map(Arc::from)
 }
 
 fn active() -> &'static RwLock<Option<Arc<str>>> {
@@ -166,6 +157,13 @@ mod tests {
         commit(true);
         assert_eq!(shown(), next, "the option is applied");
         commit(false);
+        // The picture of the next start reads what was saved here.
+        let saved = oh_assets::camera_profile::saved_options().expect("the saved options");
+        let value = oh_assets::camera_profile::graphics_options(&saved, "")
+            .filter(|(key, _)| key.eq_ignore_ascii_case(option))
+            .last()
+            .map(|(_, value)| value.to_owned());
+        assert_eq!(value, Some(next.to_string()));
     }
 
     #[test]

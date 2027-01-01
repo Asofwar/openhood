@@ -1,14 +1,19 @@
-use std::{collections::BTreeMap, fs, path::Path, str::FromStr};
+use std::{collections::BTreeMap, path::Path, str::FromStr};
 
 use anyhow::{ensure, Context, Result};
 
 use super::{graphics_options, read_graphics_rules, rule_lines};
 
-/// Reads whether the selected profile draws the active lot's objects with
-/// their most detailed LOD at any distance (`ForceActiveLotObjectsToHighLOD`).
-/// A missing profile or property leaves the caller's setting intact.
-pub fn active_lot_objects_high_lod(game: &Path, user: &Path) -> Result<Option<bool>> {
-    selected_flag(game, user, "ForceActiveLotObjectsToHighLOD")
+/// Reads whether the options over the device defaults draw the active lot's
+/// objects with their most detailed LOD at any distance
+/// (`ForceActiveLotObjectsToHighLOD`). Without options, defaults or the
+/// property the caller's setting stays intact.
+pub fn active_lot_objects_high_lod(
+    game: &Path,
+    options: &str,
+    defaults: &str,
+) -> Result<Option<bool>> {
+    selected_flag(game, options, defaults, "ForceActiveLotObjectsToHighLOD")
 }
 
 /// Reads the camera speed, in metres per second, above which a game with one
@@ -24,21 +29,17 @@ fn parse_one_lot_speed(rules: &str) -> Result<Option<f32>> {
     parse_property(rules, SPEED, "[options]\nmaxactivelots = 1\n", "")
 }
 
-fn selected_flag(game: &Path, user: &Path, property: &str) -> Result<Option<bool>> {
-    selected_property(game, user, property)
-}
-
-fn selected_property<T>(game: &Path, user: &Path, property: &str) -> Result<Option<T>>
-where
-    T: FromStr<Err: std::error::Error + Send + Sync + 'static>,
-{
-    let options = fs::read_to_string(user.join("Options.ini")).unwrap_or_default();
-    let defaults = fs::read_to_string(user.join("DeviceConfig.log")).unwrap_or_default();
+fn selected_flag(
+    game: &Path,
+    options: &str,
+    defaults: &str,
+    property: &str,
+) -> Result<Option<bool>> {
     if options.is_empty() && defaults.is_empty() {
         return Ok(None);
     }
     read_graphics_rules(game, property, |rules| {
-        parse_property(rules, property, &options, &defaults)
+        parse_property(rules, property, options, defaults)
     })
 }
 
@@ -126,6 +127,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     const RULES: &str = r#"
@@ -152,27 +155,16 @@ end
     fn profile_picks_installed_setting_numbers_and_preserves_prior_properties() -> Result<()> {
         let root = tempfile::tempdir()?;
         let bin = root.path().join("Game/Bin");
-        let user = root.path().join("user");
-        fs::create_dir_all(&user)?;
-        assert_eq!(
-            selected_flag(root.path(), &user, "RenderShadowsEnabled")?,
-            None
-        );
+        let shadows = |options, defaults| {
+            selected_flag(root.path(), options, defaults, "RenderShadowsEnabled")
+        };
+        // Without a choice the rules are not even read.
+        assert_eq!(shadows("", "")?, None);
         fs::create_dir_all(&bin)?;
         fs::write(bin.join("GraphicsRules.sgr"), RULES)?;
-        fs::write(user.join("DeviceConfig.log"), DEFAULTS)?;
-        assert_eq!(
-            selected_flag(root.path(), &user, "RenderShadowsEnabled")?,
-            Some(false)
-        );
-        fs::write(
-            user.join("Options.ini"),
-            "[options]\nadvancedrendering = 8\nlightingquality = 71 ; user\n",
-        )?;
-        assert_eq!(
-            selected_flag(root.path(), &user, "RenderShadowsEnabled")?,
-            Some(true)
-        );
+        assert_eq!(shadows("", DEFAULTS)?, Some(false));
+        let options = "[options]\nadvancedrendering = 8\nlightingquality = 71 ; user\n";
+        assert_eq!(shadows(options, DEFAULTS)?, Some(true));
         Ok(())
     }
 
@@ -230,12 +222,9 @@ end
         let bin = root.path().join("Game/Bin");
         fs::create_dir_all(&bin)?;
         fs::write(bin.join("GraphicsRules.sgr"), rules)?;
-        fs::write(
-            root.path().join("Options.ini"),
-            "[options]\ntexturequality = 2\n",
-        )?;
+        let options = "[options]\ntexturequality = 2\n";
         assert_eq!(
-            active_lot_objects_high_lod(root.path(), root.path())?,
+            active_lot_objects_high_lod(root.path(), options, "")?,
             Some(true)
         );
         Ok(())

@@ -586,6 +586,8 @@ pub struct LotFrameStatus {
     pub object_nodes_pending: bool,
     /// Failed model or texture loads for detail objects submitted by this lot.
     pub detail_load_failures: usize,
+    /// Objects left out of this frame because the memory had no room for their model.
+    pub waiting_for_memory: usize,
     /// Delay until a material animation, reflection probe, or shadow caster needs a redraw.
     pub next_animation_frame: Option<std::time::Duration>,
     /// Whether this frame samples a captured exterior probe.
@@ -906,7 +908,7 @@ pub fn open_lot_until(
     )?;
     match fading {
         Ok(fading) => {
-            let quality = TerrainLod::from_user_dir().tree_quality();
+            let quality = TerrainLod::installed().tree_quality();
             lot.objects.set_tree_fading(fading.with_quality(quality));
         }
         Err(error) => issues.push(format!("Tree fading near the camera: {error:#}")),
@@ -1022,9 +1024,7 @@ fn prepare_open_lot(
     let mut water_mesh = None;
     let mut pools = pools::PoolWater::default();
     let mut installed_lot_instance = None;
-    let installed_settings = installed_parts
-        .as_ref()
-        .map(|_| TerrainLod::from_user_dir());
+    let installed_settings = installed_parts.as_ref().map(|_| TerrainLod::installed());
     let installed_camera = installed_settings
         .and_then(TerrainLod::draw_distance)
         .zip(std::env::var_os("OPENHOOD_GAME_DIR").filter(|path| !path.is_empty()))
@@ -2357,7 +2357,7 @@ pub use created_models::CreatedModel;
 pub use floor_marks::FloorTile;
 pub use indicators::SlotModel;
 pub use near_land::{LandJob, LandPiece};
-pub use photo::PhotoView;
+pub use photo::{PhotoView, PictureWait};
 use picking::Surface;
 pub use picking::{SceneHit, SceneHitKind};
 
@@ -2839,7 +2839,7 @@ impl OpenLot {
             let gradient = SkyGradient::new(sky.colors, sky.toward_sun)?
                 .with_world_dome(origin, self.probe_yaw)?
                 .with_minimum_y(sea_surface_y - 0.5)?;
-            let Some(high_resolution) = TerrainLod::from_user_dir().bloom_high_resolution() else {
+            let Some(high_resolution) = TerrainLod::installed().bloom_high_resolution() else {
                 return Ok(gradient);
             };
             match sky.bloom_weight {
@@ -4177,6 +4177,11 @@ impl OpenLot {
             match state {
                 ObjectStatus::Loading => status.loading += 1,
                 ObjectStatus::Hidden => status.hidden += 1,
+                ObjectStatus::Waiting(error) => {
+                    status.waiting_for_memory += 1;
+                    status.detail_load_failures += 1;
+                    status.issues.push(format!("Object {id}: {error}"));
+                }
                 ObjectStatus::Missing(error) => {
                     if Some(id) == self.expected_missing {
                         status.expected_omissions += 1;

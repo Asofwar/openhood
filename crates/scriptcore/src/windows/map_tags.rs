@@ -4,6 +4,7 @@
 use super::{lock, WindowRegistry, MAIN_WINDOW, SCENE_WINDOW_ID, WINDOWS};
 use crate::{saved_camera::SavedCameraView, saved_native_reader::camera};
 use oh_assets::camera_profile::WORLD_FOV;
+use std::sync::Mutex;
 
 mod bindings;
 pub(super) use bindings::Anchors;
@@ -301,7 +302,7 @@ impl WindowRegistry {
 
 pub(crate) fn init(offset: [u8; 8], motion: [f32; 9], border: [u8; 16], fade: Point, alpha: u32) {
     let settings = Settings::decode(offset, motion, border, fade, alpha);
-    let view = camera::view();
+    let view = camera::seen();
     let mut registry = lock(&WINDOWS);
     if let Some(scene) = registry.configure_tags(settings, view) {
         registry.invalidate(scene);
@@ -309,8 +310,12 @@ pub(crate) fn init(offset: [u8; 8], motion: [f32; 9], border: [u8; 16], fade: Po
 }
 
 pub(crate) fn update_camera() {
-    let view = camera::view();
-    lock(&WINDOWS).set_tag_camera(view);
+    update_camera_of(&WINDOWS);
+}
+
+fn update_camera_of(windows: &Mutex<WindowRegistry>) {
+    let view = camera::seen();
+    lock(windows).set_tag_camera(view);
 }
 
 pub(crate) fn update_tags() {
