@@ -449,6 +449,12 @@ impl Transition {
         self.curve.is_some()
     }
 
+    /// Whether the camera is on its way to or from the map.
+    pub(super) fn changes_mode(&self) -> bool {
+        self.curve
+            .is_some_and(|curve| matches!(curve.mode, Mode::Entering | Mode::Leaving))
+    }
+
     /// Effective mode during the pending transition, after the zoom limiter.
     pub(super) fn effective_map(&self) -> bool {
         self.curve.is_some_and(|curve| curve.mode.map())

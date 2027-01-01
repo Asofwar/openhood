@@ -35,9 +35,9 @@ use oh_scriptcore::{
         SET_PHOTO_PRODUCER_V2,
     },
     saved_camera::{
-        GetGroundInViewV1, GetSavedCameraV9, GetWallCutawayFocusV1, SavedCameraProjection,
+        GetGroundInViewV1, GetSavedCameraV10, GetWallCutawayFocusV1, SavedCameraProjection,
         SavedCameraScene, SavedCameraView, GET_GROUND_IN_VIEW_SYMBOL_V1,
-        GET_SAVED_CAMERA_SYMBOL_V9, GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
+        GET_SAVED_CAMERA_SYMBOL_V10, GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
     },
     ui_frame::{SetDisplayModeV1, SET_DISPLAY_MODE_SYMBOL_V1},
     InstalledWorldPathV1, SavedLotSelection, INSTALLED_WORLD_PATH_V1,
@@ -170,7 +170,7 @@ struct LiveSceneSources {
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     positions: oh_scriptcore::clock_frame::VisitPositionFrameV1,
     materials: materials::Source,
-    camera: GetSavedCameraV9,
+    camera: GetSavedCameraV10,
     photo_trace: oh_scriptcore::photo_frame::TracePhotoV1,
     wall_focus: GetWallCutawayFocusV1,
     submission: Option<SubmissionMarker>,
@@ -257,7 +257,7 @@ impl LiveSceneSources {
         }
         .context("find the live bone position visitor")?;
         // SAFETY: the DLL's versioned camera export writes one SavedCameraScene.
-        let camera = *unsafe { library.get::<GetSavedCameraV9>(GET_SAVED_CAMERA_SYMBOL_V9) }
+        let camera = *unsafe { library.get::<GetSavedCameraV10>(GET_SAVED_CAMERA_SYMBOL_V10) }
             .context("find the active world camera")?;
         // SAFETY: the versioned export traces a borrowed batch in the active reader.
         let photo_trace = *unsafe {

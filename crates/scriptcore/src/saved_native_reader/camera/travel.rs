@@ -83,6 +83,10 @@ impl Travel {
         self.duration - self.elapsed
     }
 
+    pub(super) fn carries_eye(&self) -> bool {
+        self.carries_eye
+    }
+
     fn amount(&self) -> f32 {
         if self.elapsed >= self.duration || self.duration <= 0. {
             1.
