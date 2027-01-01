@@ -32,7 +32,7 @@ fn cut(start: [f32; 2], end: [f32; 2]) -> DirectedWallCutout {
     DirectedWallCutout {
         start,
         end,
-        mode: 0,
+        storey: 0,
         mask_key_index: 0,
         mask: None,
     }

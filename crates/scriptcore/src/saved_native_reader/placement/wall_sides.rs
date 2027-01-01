@@ -228,7 +228,7 @@ mod tests {
         let row = |start, end| DirectedWallCutout {
             start,
             end,
-            mode: 0,
+            storey: 0,
             mask_key_index: 0,
             mask: None,
         };

@@ -67,7 +67,7 @@ fn contact(vfs: &Vfs, object: &objd::Object) -> Option<Contact> {
         .peekable();
     let lines = if holes.peek().is_some() {
         holes
-            .filter(|cut| cut.mode == 0)
+            .filter(|cut| cut.storey == 0)
             .map(|cut| [cut.start, cut.end])
             .collect()
     } else if object.backs_onto_wall() {
@@ -223,7 +223,10 @@ pub(in crate::lot_data) fn collect(
         for (i, cut) in def.walls.iter().enumerate() {
             let Some(texture) = cut.mask else { continue };
             if def.walls[..i].iter().any(|e| {
-                e.mask == cut.mask && e.mode == cut.mode && e.start == cut.end && e.end == cut.start
+                e.mask == cut.mask
+                    && e.storey == cut.storey
+                    && e.start == cut.end
+                    && e.end == cut.start
             }) {
                 continue;
             }
@@ -397,8 +400,7 @@ fn cut_line(
     def: &Definition,
     index: usize,
 ) -> Option<(u32, Vec2, Vec2)> {
-    // Only mode 0 occurs in the installed catalogs; it cuts on the object's level.
-    let cut = def.walls.get(index).filter(|cut| cut.mode == 0)?;
+    let cut = def.walls.get(index)?;
     let stand = stand(object, location, lowest_level)?;
     let (a, b) = if location.is_some() {
         let octant = (object.yaw / FRAC_PI_4).round_ties_even().rem_euclid(8.) as i32;
@@ -408,7 +410,7 @@ fn cut_line(
     } else {
         place_line(stand, [cut.start, cut.end])?
     };
-    Some((stand.level, a, b))
+    Some((stand.level.checked_add_signed(cut.storey)?, a, b))
 }
 
 /// Where an object meets its walls.
@@ -558,7 +560,7 @@ mod tests {
         let cut = DirectedWallCutout {
             start: [-0.5, 0.5],
             end: [0.5, 0.5],
-            mode: 0,
+            storey: 0,
             mask_key_index: 1,
             mask: None,
         };
@@ -575,8 +577,12 @@ mod tests {
             cut_line(&object, None, -1, &def, 0),
             Some((3, Vec2::new(3.5, 6.5), Vec2::new(4.5, 6.5)))
         );
-        def.walls[0].mode = 1;
-        assert!(cut_line(&object, Some(location), -1, &def, 0).is_none());
+        // The upper rows of a stable door cut the wall above it.
+        def.walls[0].storey = 1;
+        assert_eq!(
+            cut_line(&object, Some(location), -1, &def, 0),
+            Some((3, Vec2::new(4., 4.), Vec2::new(5., 4.)))
+        );
     }
 
     #[test]
@@ -592,7 +598,7 @@ mod tests {
         let cut = |[start, end]: [f32; 2]| DirectedWallCutout {
             start: [start, -0.5],
             end: [end, -0.5],
-            mode: 0,
+            storey: 0,
             mask_key_index: 1,
             mask: None,
         };
