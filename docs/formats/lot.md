@@ -460,7 +460,7 @@ MATD `AlphaMaskThreshold` (ключ `E77A2B60`) активирует обычн�
   - В мире антиутопии вместо них `Distopia` и `DistopiaLights`.
   - Имя материала хранится в Model и попадает в сохранение, как в оригинале.
   - Состояние есть у 128 товаров установки, у 25 из них в нём меняются множители смешиваемых частей. Карты `DiffuseMap` переключаются у всех.
-  - Состояние может сменить и шейдер части: `FullBright` на `Phong` и обратно (фары в `carLightsOff`), `PhongAlpha`, `GlassForObjects` или `Additive` на непрозрачный и обратно. Из `FullBright` состояния берутся карта, `BloomFactor`, `VertexColorScale` и `AlphaMaskThreshold`, из `Phong` и шейдеров зданий — `Diffuse` и `AlphaMaskThreshold` (см. [rcol.md](rcol.md)). Не переносится блик (`Specular`, `SpecularMap`, `Shininess`).
+  - Состояние может сменить и шейдер части: `FullBright` на `Phong` и обратно (фары в `carLightsOff`), `PhongAlpha`, `GlassForObjects` или `Additive` на непрозрачный и обратно. Из `FullBright` состояния берутся карта, `BloomFactor`, `VertexColorScale` и `AlphaMaskThreshold`, из `Phong` и шейдеров зданий — `Diffuse` и `AlphaMaskThreshold`, из `Phong` ещё и отражение (`Specular`, `SpecularMap`, `Shininess`, `FresnelOffset`, `SpecStyle`; см. [rcol.md](rcol.md)).
   - Окна светятся картой `EmissionMap` этого состояния, см. [«Карты свечения»](rcol.md#карты-свечения).
   - В дальних моделях участков (MODL в файлах миров) такого состояния нет. Их окна светятся по карте, как описано выше.
 

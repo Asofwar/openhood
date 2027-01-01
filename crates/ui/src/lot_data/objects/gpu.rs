@@ -205,6 +205,27 @@ fn mesh_bytes(lod: &ColorLod, key: &BatchKey) -> u64 {
 }
 
 impl<'a> CachePlan<'a> {
+    /// What the plan takes once it also holds this mesh and its images.
+    fn bytes_with(
+        &self,
+        frame: &ObjectFrame,
+        lod: &ColorLod,
+        key: &BatchKey,
+        images: &BTreeSet<TextureFrame>,
+    ) -> u64 {
+        let mesh = if self.meshes.contains_key(key) {
+            0
+        } else {
+            mesh_bytes(lod, key)
+        };
+        let images: u64 = images
+            .iter()
+            .filter(|key| !self.images.contains_key(*key))
+            .map(|&key| frame.planned_image(key).0)
+            .sum();
+        self.bytes.saturating_add(mesh).saturating_add(images)
+    }
+
     fn draw(
         &mut self,
         frame: &'a ObjectFrame,
@@ -221,28 +242,15 @@ impl<'a> CachePlan<'a> {
             }
             let model = &frame.models[&group.key];
             let lod = &model.lods[group.lod_index];
-            let key = group.batch_key(model);
-            let image_keys: BTreeSet<_> = group
-                .colors
-                .iter()
-                .chain(&group.overlays)
-                .flatten()
-                .copied()
-                .collect();
-            let mesh_bytes = if self.meshes.contains_key(&key) {
-                0
-            } else {
-                mesh_bytes(lod, &key)
-            };
-            let images_bytes: u64 = image_keys
-                .iter()
-                .filter(|key| !self.images.contains_key(*key))
-                .map(|&key| frame.planned_image(key).0)
-                .sum();
-            let bytes = self
-                .bytes
-                .saturating_add(mesh_bytes)
-                .saturating_add(images_bytes);
+            let mut key = group.batch_key(model);
+            let mut image_keys: BTreeSet<_> = key.images().collect();
+            let mut bytes = self.bytes_with(frame, lod, &key, &image_keys);
+            if bytes > budget && !key.shines.is_empty() {
+                // Rather an object without its shine than none.
+                key.shines.clear();
+                image_keys = key.images().collect();
+                bytes = self.bytes_with(frame, lod, &key, &image_keys);
+            }
             if bytes > budget {
                 plan.stats.omitted_by_budget += group.instances.len();
                 continue;
@@ -430,6 +438,11 @@ impl LotObjectGpu {
         self.buffer = InstanceBuffer::new(device, count)?;
         self.capacity = count;
         Ok(())
+    }
+
+    /// The minimum shader tier has no reflections on objects.
+    pub(super) fn shows_shine(&self) -> bool {
+        matches!(self.mirror_mode, MirrorMode::Sharp)
     }
 
     pub(in crate::lot_data) fn with_mirror_mode(mut self, mode: MirrorMode) -> Self {
@@ -652,28 +665,42 @@ impl LotObjectGpu {
                             let [r, g, b] = diffuse.color;
                             [r, g, b, diffuse.cutoff].map(f32::to_bits)
                         });
-                        *indices.entry((base, overlay, bits)).or_insert_with(|| {
-                            let style = if key.video == Some(base.key) {
-                                SceneSurface::Screen
-                            } else if let Some((_, ice, bits)) =
-                                key.sculpture.filter(|s| s.0 == base.key)
-                            {
-                                SceneSurface::Sculpture {
-                                    ice,
-                                    parameters: bits.map(f32::from_bits),
-                                }
-                            } else if let Some(DiffuseUse { color, cutoff }) = diffuse {
-                                SceneSurface::Material { color, cutoff }
-                            } else {
-                                SceneSurface::Object
-                            };
-                            slots.push((
-                                &self.images[&base].0,
-                                overlay.map(|image| &self.images[&image].0),
-                                style,
-                            ));
-                            slots.len() - 1
-                        })
+                        let shine = key.shines.get(part).copied().flatten();
+                        let shine = shine.zip(diffuse.and_then(|diffuse| diffuse.shine));
+                        let shine_key = shine.map(|(map, shine)| {
+                            let [r, g, b] = shine.color;
+                            let numbers = [r, g, b, shine.power, shine.offset, shine.level];
+                            (map, numbers.map(f32::to_bits))
+                        });
+                        *indices
+                            .entry((base, overlay, bits, shine_key))
+                            .or_insert_with(|| {
+                                let style = if key.video == Some(base.key) {
+                                    SceneSurface::Screen
+                                } else if let Some((_, ice, bits)) =
+                                    key.sculpture.filter(|s| s.0 == base.key)
+                                {
+                                    SceneSurface::Sculpture {
+                                        ice,
+                                        parameters: bits.map(f32::from_bits),
+                                    }
+                                } else if let Some(DiffuseUse { color, cutoff, .. }) = diffuse {
+                                    SceneSurface::Material {
+                                        color,
+                                        cutoff,
+                                        shine: shine
+                                            .map(|(map, shine)| (&self.images[&map].0, shine)),
+                                    }
+                                } else {
+                                    SceneSurface::Object
+                                };
+                                slots.push((
+                                    &self.images[&base].0,
+                                    overlay.map(|image| &self.images[&image].0),
+                                    style,
+                                ));
+                                slots.len() - 1
+                            })
                     })
                 })
                 .collect();
@@ -933,6 +960,7 @@ mod tests {
             lod: 0,
             colors: images.iter().map(|&id| Some(image(id))).collect(),
             overlays: Vec::new(),
+            shines: Vec::new(),
             geometry: None,
             material: None,
             fullbright_placement: None,
@@ -1130,6 +1158,7 @@ mod tests {
             distance: 0.,
             surface: Default::default(),
             overlays: Vec::new(),
+            shines: Vec::new(),
             colors: vec![Some(TextureFrame {
                 key: authored,
                 index: 1,
@@ -1244,6 +1273,7 @@ mod tests {
                 distance: 0.,
                 surface: Default::default(),
                 overlays: Vec::new(),
+                shines: Vec::new(),
                 colors: Vec::new(),
             }],
             models: BTreeMap::from([(mesh, FrameModel::Resident(Arc::new(model)))]),

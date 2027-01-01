@@ -122,6 +122,22 @@ pub struct DiffuseUse {
     pub color: [f32; 3],
     /// The surface has holes where the alpha of the map is lower. It is solid at zero.
     pub cutoff: f32,
+    pub shine: Option<Shine>,
+}
+
+/// What a Phong material reflects besides its colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shine {
+    /// SpecularMap, the share of the reflection at each place.
+    pub map: Tgi,
+    /// Specular, the linear factor of the map.
+    pub color: [f32; 3],
+    /// Shininess, the exponent of the highlight.
+    pub power: f32,
+    /// FresnelOffset, the share of the surroundings that a surface seen straight on reflects.
+    pub offset: f32,
+    /// SpecStyle, the sharpest level of the reflected cube in use.
+    pub level: f32,
 }
 
 /// How the parts of a mesh use their diffuse maps, by default or in a named material state.

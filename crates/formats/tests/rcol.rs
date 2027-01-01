@@ -386,7 +386,13 @@ fn a_material_state_can_change_the_factor_and_the_holes_of_a_part() {
         push(&mut matd, &[threshold.to_bits()]);
         matd
     };
-    let uses = |color, cutoff| Some(rcol::DiffuseUse { color, cutoff });
+    let uses = |color, cutoff| {
+        Some(rcol::DiffuseUse {
+            color,
+            cutoff,
+            shine: None,
+        })
+    };
     let (white, brown) = ([1.; 4], [0.5, 0.25, 0.125, 0.5]);
     // A plant without holes that wilts, and a state like the default.
     let plant = states([
@@ -419,6 +425,52 @@ fn a_material_state_can_change_the_factor_and_the_holes_of_a_part() {
     assert_eq!(cutoff(None), 0.);
     assert_eq!(cutoff(Some(LIT)), 1. / 255.);
     assert!(cutoff(Some(2)) > 1.);
+}
+
+#[test]
+fn a_phong_material_names_what_it_reflects() {
+    const PHONG: u32 = 0xb910_5a6d;
+    let matd = |shader, specular: f32, power: f32, last: u32| {
+        let mut matd = tagged(b"MATD", &[0x103, 0, shader, 0, 0, 0]);
+        matd.extend(tagged(b"MTNF", &[0, 0, 6]));
+        push(&mut matd, &[rcol::DIFFUSE_MAP, 4, 4, 112]);
+        push(&mut matd, &[0xad52_8a60, 4, 4, 128]);
+        push(&mut matd, &[0x2ce1_1842, 1, 3, 144, 0xf755_f7ff, 1, 1, 156]);
+        push(&mut matd, &[0xfb66_a8cb, 1, 1, 160, last, 1, 1, 164]);
+        push(&mut matd, &[0x3000_0001, 0, 0, 0, 0x3000_0001, 0, 0, 0]);
+        push(
+            &mut matd,
+            &[specular, specular, specular, power, 0.1, 1.].map(f32::to_bits),
+        );
+        matd
+    };
+    const STYLE: u32 = 0x9554_d40f;
+    let shine = |materials, state| {
+        let uses = states(materials).diffuse_uses;
+        uses.part(0, state).and_then(|diffuse| diffuse.shine)
+    };
+    // The body of a car, without a reflection in one state.
+    let car = || {
+        [
+            matd(PHONG, 1., 200., STYLE),
+            matd(PHONG, 0., 200., STYLE),
+            matd(PHONG, 1., 20., STYLE),
+        ]
+    };
+    let body = shine(car(), None).unwrap();
+    assert_eq!(body.map, key(types::DDS, 100));
+    assert_eq!((body.color, body.power), ([1.; 3], 200.));
+    assert_eq!((body.offset, body.level), (0.1, 1.));
+    assert_eq!(shine(car(), Some(LIT)), None);
+    assert_eq!(shine(car(), Some(2)).unwrap().power, 20.);
+    // A missing or broken number, and a shader with another rule.
+    for other in [
+        matd(PHONG, 1., 200., 0x1234_5678),
+        matd(PHONG, 1., f32::NAN, STYLE),
+        matd(0x8d34_6bbc, 1., 200., STYLE),
+    ] {
+        assert_eq!(shine([other.clone(), other.clone(), other], None), None);
+    }
 }
 
 #[test]

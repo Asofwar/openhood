@@ -394,6 +394,8 @@ pub struct ObjectGroup {
     surface: materials::Surface,
     colors: Vec<Option<TextureFrame>>,
     overlays: Vec<Option<TextureFrame>>,
+    /// The maps of what the parts reflect.
+    shines: Vec<Option<TextureFrame>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -415,6 +417,8 @@ struct BatchKey {
     lod: u32,
     colors: Vec<Option<TextureFrame>>,
     overlays: Vec<Option<TextureFrame>>,
+    /// The maps of what the parts reflect.
+    shines: Vec<Option<TextureFrame>>,
     fullbright_placement: Option<Tgi>,
     /// The selected geometry state, if this LOD has it.
     geometry: Option<u32>,
@@ -424,7 +428,8 @@ struct BatchKey {
 
 impl BatchKey {
     fn images(&self) -> impl Iterator<Item = TextureFrame> + '_ {
-        self.colors.iter().chain(&self.overlays).flatten().copied()
+        let layers = self.overlays.iter().chain(&self.shines);
+        self.colors.iter().chain(layers).flatten().copied()
     }
 
     fn fullbright_part(&self, lod: &ColorLod, index: usize) -> Option<PartFullBright> {
@@ -476,6 +481,7 @@ impl ObjectGroup {
             lod: self.lod,
             colors: self.colors.clone(),
             overlays: self.overlays.clone(),
+            shines: self.shines.clone(),
             fullbright_placement,
             geometry: self
                 .surface
@@ -2102,6 +2108,7 @@ fn add_to_group(
             instances: Vec::new(),
             colors: Vec::new(),
             overlays: Vec::new(),
+            shines: Vec::new(),
         });
     group.distance = group.distance.min(distance);
     group.instances.push(instance);
@@ -2158,7 +2165,20 @@ fn resolve_colors(
     let mut refused = false;
     let mut held = Vec::new();
     let base_count = lod.colors.len() + lod.particle_jets.len();
-    let layers = overlays.iter().map(|key| (key.as_slice(), false));
+    let shines: Vec<_> = (0..lod.mesh.parts.len())
+        .filter(|_| assets.gpu.is_some_and(LotObjectGpu::shows_shine))
+        .map(|part| {
+            Some(
+                lod.diffuse_uses
+                    .part(part, group.surface.material)?
+                    .shine?
+                    .map,
+            )
+        })
+        .collect();
+    let shine_base = base_count + overlays.len();
+    let layers = overlays.iter().chain(&shines);
+    let layers = layers.map(|key| (key.as_slice(), false));
     for (index, (candidates, placement_diffuse)) in parts.chain(ramps).chain(layers).enumerate() {
         if index < lod.colors.len() {
             if group.surface.burned_glass
@@ -2221,6 +2241,10 @@ fn resolve_colors(
                         ready = false;
                         break;
                     }
+                    // Without room for its map an object is drawn as if it did not shine.
+                    AssetState::Failed(_) if index >= shine_base && request.handle.is_refused() => {
+                        break;
+                    }
                     AssetState::Failed(_) if frees && request.handle.is_refused() => {
                         ready = false;
                         refused = true;
@@ -2262,6 +2286,11 @@ fn resolve_colors(
         }
         if index < base_count {
             group.colors.push(color);
+        } else if index >= shine_base {
+            if color.is_some() && group.colors[index - shine_base].is_some() {
+                group.shines.resize(lod.mesh.parts.len(), None);
+                group.shines[index - shine_base] = color;
+            }
         } else if color.is_some() && group.colors[index - base_count].is_some() {
             group.overlays.resize(lod.mesh.parts.len(), None);
             group.overlays[index - base_count] = color;

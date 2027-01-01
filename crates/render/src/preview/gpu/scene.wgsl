@@ -32,16 +32,19 @@ struct ObjectLamp {
     color: vec4<f32>,
 }
 @group(2) @binding(8) var<storage, read> object_lamps: array<ObjectLamp>;
+// Black until the surroundings have been captured.
+@group(2) @binding(9) var exterior_specular_cube: texture_cube<f32>;
 @group(1) @binding(5) var material_bloom_sampler: sampler;
 
-@group(1) @binding(12) var roof_noise: texture_2d<f32>;
+// The noise of a roof, or how much of the reflection an object shows at each place.
+@group(1) @binding(12) var noise_or_shine: texture_2d<f32>;
 
 // The Roof effect multiplies its atlas by a map laid over the lot from above. A
 // face that looks down has one color, that of the corner of the map.
 fn roof_color(input: VertexOutput, color: vec4<f32>, metres: f32) -> vec4<f32> {
     if metres <= 0.0 { return color; }
     let uv = select(vec2(0.0), input.world.xz / metres, input.normal.y >= 0.0);
-    return vec4(color.rgb * textureSample(roof_noise, diffuse_sampler, uv).rgb, color.a);
+    return vec4(color.rgb * textureSample(noise_or_shine, diffuse_sampler, uv).rgb, color.a);
 }
 
 fn authored_bloom_alpha(alpha: f32) -> f32 {
@@ -179,6 +182,40 @@ fn shade_exterior_material(
         - direct_subtraction * direct;
 }
 
+// What a Phong surface outdoors reflects: a highlight of the sun and of each lamp,
+// and the captured surroundings, more of them at a low angle. Sun and lamps
+// count on their side only, the sun also by its shadow.
+fn shine(input: VertexOutput, front: bool, visibility: f32) -> vec3<f32> {
+    let gloss = authored_material.shine;
+    if gloss.w < 1.0 || sunlight.diffuse_probe.x <= 0.0 { return vec3(0.0); }
+    let face_normal = cross(dpdy(input.world), dpdx(input.world));
+    let outward = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
+    let normal = select(-outward, outward, front);
+    let to_eye = normalize(sunlight.camera_eye.xyz - input.world);
+    let facing = dot(normal, to_eye);
+    let mirrored = 2.0 * facing * normal - to_eye;
+    let power = gloss.w - 1.0;
+    let sun = sunlight.toward_light.xyz;
+    var light = sunlight.sun_color.rgb * clamp(100.0 * dot(normal, sun) * visibility, 0.0, 1.0)
+        * pow(clamp(dot(mirrored, sun), 0.0, 1.0), power);
+    let first = u32(input.lamps.x);
+    for (var i = 0u; i < u32(input.lamps.y); i++) {
+        let lamp = object_lamps[first + i];
+        light += lamp.color.rgb * clamp(100.0 * dot(normal, lamp.direction.xyz), 0.0, 1.0)
+            * pow(clamp(dot(mirrored, lamp.direction.xyz), 0.0, 1.0), power);
+    }
+    let ray = rotate_y(mirrored, sunlight.diffuse_probe.yz);
+    // A face of the cube spans two units at the distance one.
+    let texels = 0.5 * f32(textureDimensions(exterior_specular_cube).x)
+        / max(abs(ray.x), max(abs(ray.y), abs(ray.z)));
+    let step = texels * max(length(dpdx(ray)), length(dpdy(ray)));
+    let level = max(log2(max(step, 1.0)), authored_material.shine_probe.y);
+    let around = textureSampleLevel(exterior_specular_cube, diffuse_sampler, ray, level).rgb;
+    let away = 1.0 - facing;
+    light += around * clamp(away * away * away + authored_material.shine_probe.x, 0.0, 1.0);
+    return light * textureSample(noise_or_shine, diffuse_sampler, input.uv).rgb * gloss.rgb;
+}
+
 // Lights a wall top cap like the game's WallTop effect: the exterior light of an
 // upward-facing surface (probe sampled along +Y plus the sun color times the
 // cosine to +Y), without shadows, then blended with the horizon color by fog.
@@ -256,7 +293,9 @@ fn shade_exterior(
     input: VertexOutput, color: vec4<f32>, front: bool, visibility: f32,
 ) -> vec3<f32> {
     return outside_air(
-        input, shade_exterior_material(input, color, front, visibility, vec3(0.0)) + input.interior_light,
+        input,
+        shade_exterior_material(input, color, front, visibility, vec3(0.0)) + input.interior_light
+            + shine(input, front, visibility),
     );
 }
 

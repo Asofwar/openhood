@@ -203,6 +203,13 @@ fn render(
                 .and_then(|key| images.get(&key))
                 .context("missing TXTC source image")
         };
+        // The other target, if the step names one, or its image.
+        let drawn = || match word(step, 0x8a70_06db) {
+            None => source(),
+            Some(0x021e_9cd3) if use_secondary => Ok(alternate),
+            Some(0x021e_9cd5) if !use_secondary => Ok(alternate),
+            _ => bail!("unsupported TXTC image source target"),
+        };
         let rect = vector(step, 0xa3aa_fc98).unwrap_or(FULL_RECT);
         ensure!(
             rect.iter().all(|x| x.is_finite()),
@@ -252,7 +259,7 @@ fn render(
                 area.draw(target, writes, blend, |_, _| color)?;
             }
             CHANNEL_SELECT | REMAPPED_CHANNEL_SELECT => {
-                let image = source()?;
+                let image = drawn()?;
                 let channels = vector(step, 0xd0e6_9002).unwrap_or([1., 0., 0., 0.]);
                 ensure!(
                     channels.into_iter().all(|x| x.is_finite()),
@@ -283,13 +290,7 @@ fn render(
                 area.draw(target, writes, blend, |at, uv| image.sample(at, uv))?;
             }
             DRAW_IMAGE => {
-                let image = match word(step, 0x8a70_06db) {
-                    None => source()?,
-                    Some(0x021e_9cd3) if use_secondary => alternate,
-                    Some(0x021e_9cd5) if !use_secondary => alternate,
-                    _ => bail!("unsupported TXTC image source target"),
-                };
-                let image = sampler(image);
+                let image = sampler(drawn()?);
                 area.draw(target, writes, blend, |at, uv| image.sample(at, uv))?;
             }
             HSV_TO_RGB => {
@@ -743,6 +744,42 @@ mod tests {
             execute(&program, [1, 1], &images, 256).unwrap().data,
             [0, 0, 0, 0]
         );
+    }
+
+    /// The map of the reflection of a car selects a channel of what it has drawn.
+    #[test]
+    fn a_channel_can_be_selected_from_the_other_target() {
+        use oh_formats::character_materials::StepParameter;
+        let step = |id, values: &[(u32, u32)]| Step {
+            id: Some(id),
+            references: Vec::new(),
+            parameters: values
+                .iter()
+                .map(|&(property, value)| StepParameter {
+                    property,
+                    encoding: 7,
+                    value: value.to_le_bytes().to_vec(),
+                })
+                .collect(),
+        };
+        let recipe = |source| Recipe {
+            version: 8,
+            pattern_size: 0,
+            part_type: 4,
+            steps: vec![
+                step(SET_TARGET, &[(0xa2c9_1332, 0x021e_9cd4)]),
+                step(COLOR_FILL, &[(0xb017_48da, 0xff_80_00_00)]),
+                step(SET_TARGET, &[]),
+                step(COLOR_FILL, &[(0xb017_48da, 0xff_0a_14_1e)]),
+                step(CHANNEL_SELECT, &[(0x8a70_06db, source), (0xb07b_3b93, 8)]),
+            ],
+            embedded: Vec::new(),
+        };
+        let images = BTreeMap::new();
+        let image = execute(&recipe(0x021e_9cd5), [1, 1], &images, 256).unwrap();
+        assert_eq!(image.data, [10, 20, 30, 128]);
+        // A target cannot be drawn on itself.
+        assert!(execute(&recipe(0x021e_9cd3), [1, 1], &images, 256).is_err());
     }
 
     #[test]
