@@ -82,6 +82,29 @@ fn nonretained_requests_check_camera_range_before_reserving_an_id() -> Result<()
 }
 
 #[test]
+fn nonretained_requests_take_the_range_from_the_view_of_the_player() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount()?;
+    update(|reader| {
+        reader.sound_sources.insert("shot".into(), Source::Deleted);
+    });
+    let at = |x| SavedCameraView {
+        eye: [x, 0., 0.],
+        target: [x, 0., -1.],
+    };
+    let scripts = |x| camera::set_position_and_target(at(x).eye, at(x).target);
+    scripts(0.);
+    camera::tests::publish(Some(at(201.)));
+    assert_eq!(start_object_sound(OWNER, "shot", 0, START), 0);
+    scripts(201.);
+    camera::tests::publish(Some(at(0.)));
+    assert_eq!(start_object_sound(OWNER, "shot", 0, START), 1);
+    camera::tests::publish(None);
+    assert_eq!(start_object_sound(OWNER, "shot", 0, START), 0);
+    Ok(())
+}
+
+#[test]
 fn a_sample_the_mixer_cannot_decode_is_refused_once() -> Result<()> {
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
     let failed = |key: &str| {

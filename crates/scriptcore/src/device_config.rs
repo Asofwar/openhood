@@ -449,6 +449,10 @@ mod tests {
     #[test]
     #[allow(unsafe_code)]
     fn current_resolution_copies_the_device_snapshot_and_one_byte_flag() {
+        // Tests of a world read the size that this one changes.
+        let _serial = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let publish: crate::ui_frame::SetDisplayModeV1 = oh_set_display_mode_v1;
         let read = || {
             let mut dimensions = [u32::MAX; 3];
