@@ -467,6 +467,75 @@ pub struct FillReport {
     pub undetermined_discs: usize,
 }
 
+/// The lights of an object on the level of `input`, each with the room it
+/// stands in. Windows are switched by the window rule.
+fn lights_by_room(
+    input: &LevelInput,
+    sunny: &BTreeSet<u32>,
+    object: &PlacedLights,
+    sun: &LightingSun,
+) -> Vec<(u32, RoomLight)> {
+    let (cells, size) = (&input.cells, input.size);
+    let is_sunny = |room: u32| room == 0 || sunny.contains(&room);
+    let assign = |p: V3| match light_room(cells, size, p[0], p[2]) {
+        Some(room) => (room, is_sunny(room)),
+        None => (0, true),
+    };
+    let windows = object
+        .lights
+        .iter()
+        .any(|l| matches!(l.light.shape, LightShape::Window(..)));
+    let inner: Vec<usize> = (0..object.lights.len())
+        .filter(|&i| object.lights[i].inside)
+        .collect();
+    let outer: Vec<usize> = (0..object.lights.len())
+        .filter(|&i| !object.lights[i].inside)
+        .collect();
+    let paired = windows && !inner.is_empty() && !outer.is_empty();
+    let partner = |i: usize| {
+        paired.then(|| {
+            if object.lights[i].inside {
+                outer[0]
+            } else {
+                inner[0]
+            }
+        })
+    };
+    let mut out = Vec::new();
+    for (i, entry) in object.lights.iter().enumerate() {
+        let mut light = entry.light;
+        light.state.owner = object.owner;
+        let (room, own_sunny) = assign(light.origin());
+        if let LightShape::Window(mut window, open) = light.shape {
+            let partner_sunny = partner(i).map(|j| assign(object.lights[j].light.origin()).1);
+            let on = window_emits(own_sunny, partner_sunny, sun.night(), object.level);
+            light.state.on = on;
+            light.light.color = light.state.color(light.light.gain);
+            window.enabled = on;
+            light.shape = LightShape::Window(window, open);
+        }
+        out.push((room, light));
+    }
+    out
+}
+
+/// The lights that reach the objects outdoors: those of shown objects in room 0,
+/// each once and of any kind. The lists of [`fill_level`] follow the rules of the
+/// room solver instead.
+pub fn outdoor_lights(
+    input: &LevelInput,
+    sunny: &BTreeSet<u32>,
+    objects: &[PlacedLights],
+    sun: &LightingSun,
+) -> Vec<RoomLight> {
+    (objects.iter())
+        .filter(|object| object.level == input.level && object.visible)
+        .flat_map(|object| lights_by_room(input, sunny, object, sun))
+        .filter(|(room, light)| *room == 0 && light.state.on)
+        .map(|(_, light)| light)
+        .collect()
+}
+
 /// Fills a solver's room light lists and object occluder clusters from the
 /// objects on its level, in the given object order. `sunny` are the sunny
 /// rooms besides room 0.
@@ -478,50 +547,15 @@ pub fn fill_level(
 ) -> FillReport {
     let mut report = FillReport::default();
     let (cells, size) = (&input.cells, input.size);
-    let is_sunny = |room: u32| room == 0 || sunny.contains(&room);
-    let assign = |p: V3| match light_room(cells, size, p[0], p[2]) {
-        Some(room) => (room, is_sunny(room)),
-        None => (0, true),
-    };
     let mut lists: BTreeMap<u32, Vec<RoomLight>> = BTreeMap::new();
     let mut occluders = Vec::new();
     let mut clusters: BTreeMap<u32, Vec<OccluderCluster>> = BTreeMap::new();
     for object in objects.iter().filter(|o| o.level == input.level) {
-        let windows = object
-            .lights
-            .iter()
-            .any(|l| matches!(l.light.shape, LightShape::Window(..)));
-        let inner: Vec<usize> = (0..object.lights.len())
-            .filter(|&i| object.lights[i].inside)
-            .collect();
-        let outer: Vec<usize> = (0..object.lights.len())
-            .filter(|&i| !object.lights[i].inside)
-            .collect();
-        let paired = windows && !inner.is_empty() && !outer.is_empty();
-        let partner = |i: usize| {
-            paired.then(|| {
-                if object.lights[i].inside {
-                    outer[0]
-                } else {
-                    inner[0]
-                }
-            })
-        };
         let only_bare_11 = object.lights.iter().any(|l| l.light.state.kind == 11);
         let owner = if object.visible { 3 } else { 1 } | if only_bare_11 { 4 } else { 0 };
-        for (i, entry) in object.lights.iter().enumerate() {
-            let mut light = entry.light;
-            light.state.owner = object.owner;
-            let (room, own_sunny) = assign(light.origin());
-            if let LightShape::Window(mut window, open) = light.shape {
-                let partner_sunny = partner(i).map(|j| assign(object.lights[j].light.origin()).1);
-                let on = window_emits(own_sunny, partner_sunny, sun.night(), input.level);
-                report.windows_on += usize::from(on);
-                light.state.on = on;
-                light.light.color = light.state.color(light.light.gain);
-                window.enabled = on;
-                light.shape = LightShape::Window(window, open);
-            }
+        for (room, light) in lights_by_room(input, sunny, object, sun) {
+            let window = matches!(light.shape, LightShape::Window(..));
+            report.windows_on += usize::from(window && light.state.on);
             let flags = if light.state.on { 0x20 } else { 0 };
             if room_takes_light(
                 room,

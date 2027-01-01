@@ -1,7 +1,10 @@
 use std::ops::Range;
 
 use anyhow::{ensure, Context, Result};
-use oh_formats::{rcol::Mesh, texture};
+use oh_formats::{
+    rcol::{Mesh, SHADERS_WITHOUT_LAMPS},
+    texture,
+};
 
 mod gpu;
 mod shadows;
@@ -12,7 +15,7 @@ pub use gpu::{
     EmissionPart, FullBrightPart, GhostFrame, GhostMaterial, GhostSurface, GlassSight, GpuCube,
     GpuFarTerrainAtlas, GpuImage, GpuMaterials, GpuMesh, HeadDraw, HeadLights, HeadPipeline,
     IndicatorDraw, Influence, InstanceBatch, InstanceBuffer, InteriorLightmapPart, LightmapUse,
-    MirrorGlass, MirrorMode, OccultSurface, OrbitCamera, PartLighting, ParticleBlend,
+    MirrorGlass, MirrorMode, ObjectLamp, OccultSurface, OrbitCamera, PartLighting, ParticleBlend,
     ParticleFluid, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
     ParticleVelocityBasis, PendingSceneTiming, PickSample, PickedGeometry, PlantDraw,
     PlantInstances, PlantMesh, PlantPart, PlantVertex, PoolMaterial, PoolMaterialSource,
@@ -21,7 +24,7 @@ pub use gpu::{
     SceneProbe, SceneRenderer, SceneSurface, SceneTimes, SeaMaterialSource, SeaProfile, Skinning,
     SkinningPipeline, SkyMaterialSource, StaticBatch, TerrainPaintGpu, TerrainPaintLayer,
     TerrainShadowFrame, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
-    WorldTerrainNormalMaps, WorldTerrainPaint, SHADOWLESS, SOLID,
+    WorldTerrainNormalMaps, WorldTerrainPaint, MAX_OBJECT_LAMPS, SHADOWLESS, SOLID,
 };
 pub use shadows::{camera_cascades, Cascade, CascadeSettings, TerrainShadowCamera};
 pub use view::{
@@ -56,6 +59,8 @@ pub struct PreparedMesh {
     pub indicators: Vec<(usize, oh_formats::rcol::IndicatorMaterial)>,
     pub center: [f32; 3],
     pub radius: f32,
+    /// Whether the shader of any part takes the light of lamps outdoors.
+    pub takes_lamps: bool,
 }
 
 impl PreparedMesh {
@@ -195,6 +200,11 @@ pub fn prepare_mesh(mesh: &Mesh) -> Result<PreparedMesh> {
         indicators: mesh.indicators.clone(),
         center,
         radius,
+        takes_lamps: mesh.parts.is_empty()
+            || (0..mesh.parts.len()).any(|part| {
+                (mesh.part_shader(part))
+                    .is_none_or(|shader| !SHADERS_WITHOUT_LAMPS.contains(&shader))
+            }),
     })
 }
 
@@ -401,6 +411,36 @@ pub fn prepare_texture_levels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fence_takes_no_lamps_outdoors() -> Result<()> {
+        const PHONG: u32 = 0xB910_5A6D;
+        const FENCE: u32 = 0x6710_7FE8;
+        let takes = |shaders: &[Option<u32>]| {
+            let part = |_: &_| oh_formats::rcol::MeshPart {
+                name: 0,
+                flags: 0,
+                indices: 0..3,
+                materials: Vec::new(),
+                textures: Vec::new(),
+            };
+            let mesh = Mesh {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                normals: vec![[0., 0., 1.]; 3],
+                uvs: vec![[0.; 2]; 3],
+                indices: vec![0, 1, 2],
+                parts: shaders.iter().map(part).collect(),
+                part_shaders: shaders.to_vec(),
+                ..Default::default()
+            };
+            prepare_mesh(&mesh).map(|mesh| mesh.takes_lamps)
+        };
+        assert!(!takes(&[Some(FENCE)])?);
+        assert!(takes(&[Some(PHONG)])?);
+        assert!(takes(&[Some(FENCE), Some(PHONG)])?);
+        assert!(takes(&[None])?);
+        Ok(())
+    }
 
     /// The chain spelled out texel by texel.
     fn plain_mip_chain(texture: &PreparedTexture) -> Vec<([u32; 2], Vec<u8>)> {

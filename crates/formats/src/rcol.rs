@@ -45,6 +45,24 @@ pub const OVERLAY_SPEC: u32 = 0x31FD_8F0A;
 pub const DROP_SHADOW_SHADER: u32 = 0xC09C_7582;
 /// The surface of a rug, which lies in the plane of the floor.
 pub const RUG_SHADER: u32 = 0x2A72_B9A1;
+/// Shaders of models whose outdoor variants read no `LightDirections`: fences,
+/// stairs, rabbit holes, windows of buildings and others.
+pub const SHADERS_WITHOUT_LAMPS: [u32; 14] = [
+    0x0CB8_2EB8,
+    0x3F40_7D4E,
+    0x413D_7051,
+    0x4CE2_F497,
+    0x5E0A_C22E,
+    0x6710_7FE8,
+    0x679A_AC4C,
+    0x7B03_6C01,
+    0x7BD0_5F63,
+    0x8A60_B969,
+    0x8D34_6BBC,
+    0xAEDE_7105,
+    0xCD67_7552,
+    0xD715_C155,
+];
 pub const DROP_SHADOW_ATLAS: u32 = 0x22AD_8507;
 
 /// MATD shader hash for the FlatMirror material.

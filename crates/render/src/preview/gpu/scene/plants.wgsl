@@ -58,6 +58,7 @@ fn shaded_plant(plant: PlantVarying) -> @location(0) vec4<f32> {
     let input = VertexOutput(
         plant.position, plant.normal, plant.uv, plant.world, plant.uv, vec2(0.0), 0.0, 0.0, 0.0,
         plant.light, plant.interior_flag, -3.4028234e38, plant.weather.xyz, 1.0,
+        vec2(0.0),
     );
     // Both sides of a leaf take the light of its one normal.
     let color = seasonal_color(vec4(texel.rgb * plant.color, texel.a), input, true);

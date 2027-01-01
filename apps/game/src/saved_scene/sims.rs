@@ -977,6 +977,10 @@ impl Scene {
                 lot.interior_light_at(level, center.to_array())
                     .map(|ambient| [ambient, [0.; 3], [0.; 3]])
             });
+        let lamps = match light {
+            Some(_) => [0; 2],
+            None => lot.light_actor_outdoors(id, level, center.to_array()),
+        };
         let waterline = self
             .pool_surface
             .map(|get| get(guid))
@@ -995,7 +999,7 @@ impl Scene {
             mesh.set_occult(&parts, Some(&actor.skin));
         }
         let mesh = lot.actor_mesh_mut(id).context("missing Sim GPU geometry")?;
-        mesh.set_character_light(gpu.0, gpu.1, light, waterline)?;
+        mesh.set_character_light(gpu.0, gpu.1, light, lamps, waterline)?;
         mesh.set_opacity(opacity, placement.w_axis.truncate().to_array());
         mesh.set_ghost_frame(GhostFrame {
             across: (placement.x_axis + placement.z_axis).truncate().to_array(),

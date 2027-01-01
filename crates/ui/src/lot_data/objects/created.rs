@@ -201,6 +201,7 @@ impl LotObjects {
                 level: node.level,
                 in_room: node.in_room,
                 light_generation: None,
+                lamps: Vec::new(),
                 key: node.key,
                 position: node.position,
                 scale: node.scale,

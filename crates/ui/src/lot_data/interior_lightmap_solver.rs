@@ -52,6 +52,12 @@ impl<'a> SolverLightmaps<'a> {
             .object_light(self.index(level)?, room, center, owner)
     }
 
+    /// Whether a point belongs to no room, not even to one under the open sky.
+    pub(super) fn outdoors(&self, level: u32, [x, _, z]: [f32; 3]) -> bool {
+        let room = (self.index(level)).and_then(|index| self.job.object_light_room(index, [x, z]));
+        room.is_none_or(|(room, _)| room == 0)
+    }
+
     /// Solver index and detail the renderer shows for `surface` on `level`.
     fn detail(&self, level: u32, surface: LightmapSurface) -> Option<(usize, usize)> {
         let index = self.index(level)?;
