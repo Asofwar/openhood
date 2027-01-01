@@ -1450,7 +1450,6 @@ impl LotObjects {
         Some((placement.id, placement.native_id?))
     }
 
-    #[cfg(test)]
     pub(super) fn tree_fading(&self) -> TreeFading {
         self.tree_fading
     }
