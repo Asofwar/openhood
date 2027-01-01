@@ -354,6 +354,8 @@ fn draw_distance(mesh: &oh_render::preview::PreparedMesh, scale: f32) -> f32 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObjectStatus {
     Loading,
+    /// The memory had no room for the model. It is asked for again.
+    Waiting(Arc<str>),
     Missing(Arc<str>),
     Hidden,
     Ready,
@@ -1716,7 +1718,12 @@ impl LotObjects {
             match handle.state() {
                 AssetState::Loading => {}
                 AssetState::Failed(error) => {
-                    missing_models.insert(key, error);
+                    let status = if handle.is_refused() {
+                        ObjectStatus::Waiting(error)
+                    } else {
+                        ObjectStatus::Missing(error)
+                    };
+                    missing_models.insert(key, status);
                 }
                 AssetState::Ready(model) => {
                     frame
@@ -1935,8 +1942,8 @@ impl LotObjects {
                 } else {
                     ObjectStatus::Hidden
                 }
-            } else if let Some(error) = missing_models.get(&placement.key) {
-                ObjectStatus::Missing(error.clone())
+            } else if let Some(status) = missing_models.get(&placement.key) {
+                status.clone()
             } else {
                 ObjectStatus::Loading
             };
@@ -2870,7 +2877,8 @@ mod tests {
             }
             assert!(matches!(others.state(), AssetState::Ready(_)));
             until(&|frame| {
-                matches!(frame.objects[&id], ObjectStatus::Missing(_))
+                assert!(!matches!(frame.objects[&id], ObjectStatus::Missing(_)));
+                matches!(frame.objects[&id], ObjectStatus::Waiting(_))
                     || !frame.missing_textures.is_empty()
             })?;
         }

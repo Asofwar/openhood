@@ -8,8 +8,8 @@ use oh_render::preview::CameraView;
 use oh_scriptcore::lot_thumbnail_frame::{
     LotThumbnailV1, SetLotThumbnailProducerV1, SET_LOT_THUMBNAIL_PRODUCER_V1,
 };
-use oh_ui::lot_data::viewer::open_lot_until;
-use std::time::{Duration, Instant};
+use oh_ui::lot_data::viewer::{open_lot_until, PictureWait};
+use std::time::Instant;
 
 pub(super) struct Registration(SetLotThumbnailProducerV1);
 impl Registration {
@@ -317,7 +317,7 @@ impl Resident {
         let (camera, options) = self.camera.view(&self.lot, frame)?;
         let target = RenderTarget::new(&renderer.device, frame.extent);
         let gpu = (&renderer.device, &renderer.queue);
-        let start = Instant::now();
+        let mut wait = PictureWait::new(Instant::now());
         loop {
             let (status, _) = self.lot.draw(
                 gpu,
@@ -327,13 +327,10 @@ impl Resident {
                 &camera,
                 &options,
             )?;
-            if status.settled() && self.lot.interior_lightmaps_ready() {
+            let lit = self.lot.interior_lightmaps_ready();
+            if wait.is_over(&status, lit, Instant::now())? {
                 break;
             }
-            ensure!(
-                start.elapsed() < Duration::from_secs(60),
-                "lot thumbnail asset deadline exceeded"
-            );
             // A window that is set up gets its turn between two frames.
             surface_setup::rest(|| renderer.device.poll(wgpu::PollType::wait_indefinitely()))?;
         }
