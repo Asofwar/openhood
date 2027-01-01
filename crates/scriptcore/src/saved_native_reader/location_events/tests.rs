@@ -1834,6 +1834,73 @@ fn a_building_that_is_an_object_is_in_the_view_of_every_other_lot() -> anyhow::R
     Ok(())
 }
 
+/// The trees of a town have an empty Location and a group that is neither a lot
+/// nor the one of the world.
+#[test]
+fn the_plants_of_the_town_are_in_the_view_of_every_lot() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    const TOWN: u64 = 1;
+    const ON_A_LOT: u64 = 2;
+    const TOWN_GROUP: u64 = 0x5555;
+    let mut states = [TOWN, ON_A_LOT].map(|guid| {
+        let mut tree = object(guid, None);
+        tree.spatial.tree = true;
+        tree.catalog = Some(Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 4,
+        });
+        tree.visual = Some(Tgi {
+            type_id: types::SPT2,
+            group: 0,
+            instance: 5,
+        });
+        tree.location = Some(NativeLocation {
+            flags: 2,
+            x: 0.,
+            z: 0.,
+            level: i32::MAX,
+        });
+        tree
+    });
+    states[0].group = TOWN_GROUP;
+    states[1].group = LOT;
+    let mounted = SavedNativeReader::mount(
+        NativeObjects::from_saved(states)?,
+        [],
+        Vec::new(),
+        GLOBAL,
+        [LOT, OTHER]
+            .map(|id| SavedLotBinding {
+                id,
+                editable: 1,
+                reserved: 0,
+            })
+            .to_vec(),
+        HashMap::new(),
+        None,
+    )?;
+    let mut saved = crate::saved_world_objects::tests::recorded(&[])?;
+    saved.guid = TOWN;
+    let plant = |x: f32| {
+        let mut columns = glam::Mat4::IDENTITY.to_cols_array_2d();
+        columns[3][0] = x;
+        (columns, 1.)
+    };
+    saved.transfer.get_or_insert_with(Default::default).plants = vec![plant(0.5), plant(3.5)];
+    mounted.set_components(&[saved])?;
+    for lot in [LOT, OTHER] {
+        let nodes = scene_entry::frame(lot).unwrap();
+        let owners: Vec<_> = nodes.iter().map(|node| node.model.guid).collect();
+        assert_eq!(owners, [TOWN, TOWN]);
+        let [first, second] = [0, 1].map(|i| nodes[i].model.handle);
+        assert!(first != 0 && second != 0 && first != second);
+        let apart = nodes[1].model.world[3][0] - nodes[0].model.world[3][0];
+        assert_eq!(apart, 3.);
+    }
+    Ok(())
+}
+
 /// The view of a lot has the Sims that are outdoors on the others near the
 /// camera, with what they hold. Those in the houses and far away are left out.
 #[test]

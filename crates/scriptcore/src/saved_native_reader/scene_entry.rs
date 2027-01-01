@@ -337,8 +337,9 @@ fn is_outdoors(reader: &Reader, at: &SavedPlacedLocation) -> bool {
 
 /// Whether the object, or what it hangs on, stands outside every lot. The save
 /// writes an empty Location there, and nothing replaces it before the first
-/// move. A created object put down there keeps its empty Location, as the
-/// kraken does. One that is out of the world stands at the detached position.
+/// move. Its group is then the one of the world or another that is no lot, as
+/// the trees and fences of a town have. A created object put down there keeps
+/// its empty Location, as the kraken does. One that is out of the world stands at the detached position.
 fn is_outside(reader: &Reader, guid: u64) -> bool {
     if let Some(at) = location(reader, guid) {
         return at.lot == 0;
@@ -352,7 +353,7 @@ fn is_outside(reader: &Reader, guid: u64) -> bool {
         });
         in_world
             && !reader.unmanaged.contains_key(&root.guid)
-            && root.group == reader.global_object_group
+            && !reader.lot_ids.contains(&root.group)
             && root.location.is_some_and(super::unplaced_location)
     })
 }

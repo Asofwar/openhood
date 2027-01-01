@@ -1754,8 +1754,13 @@ impl LotObjects {
         }
         let mut grouped = BTreeMap::new();
         let mut tree_opacity = std::mem::take(&mut self.tree_opacity);
+        // The plants of a group are neighbours and have one model.
+        let mut last = None;
         for (placement_index, placement) in self.placements.iter().enumerate() {
-            let model = frame.models.get(&placement.key);
+            let (_, model) = *last.insert(
+                last.filter(|&(key, _)| key == placement.key)
+                    .unwrap_or_else(|| (placement.key, frame.models.get(&placement.key))),
+            );
             let primary = if model.is_some() {
                 PrimaryModel::Assigned {
                     geometry_ready: true,
@@ -1788,6 +1793,7 @@ impl LotObjects {
                 let distance = eye.distance(placement.position);
                 let volume = CullVolume::of(placement, model);
                 let (mut opacity, mut clickable) = (1., true);
+                let mut far_away = 1.;
                 let mut picture = 1.;
                 let atlas = match model.lods.as_slice() {
                     [lod] => lod.vertical_billboard.as_ref(),
@@ -1812,6 +1818,8 @@ impl LotObjects {
                             tree_opacity.insert(placement.id, opacity);
                         }
                     }
+                    far_away = self.tree_fading.far_away(atlas.plant_type, distance);
+                    opacity *= far_away;
                 } else if let Some(fade) = model.fade.as_ref().filter(|fade| {
                     assets.fade.is_some()
                         && !self.for_picture
@@ -1823,10 +1831,11 @@ impl LotObjects {
                 // A meteor can project into view even from outside the camera volume.
                 // Probe captures have no dynamic shadow map of their own.
                 let meteor = placement.transform.is_meteor_shadow();
-                let far = street
-                    && atlas.is_none()
-                    && !meteor
-                    && distance > draw_distance(&model.lods[0].mesh, placement.scale);
+                let far = far_away <= 0.
+                    || street
+                        && atlas.is_none()
+                        && !meteor
+                        && distance > draw_distance(&model.lods[0].mesh, placement.scale);
                 if (meteor && world_direction.is_some()) || (!meteor && !far && visible(volume)) {
                     // Shadow and probe frames keep the pictures.
                     let grown = atlas
@@ -3180,6 +3189,57 @@ mod tests {
                 "model never loaded"
             );
             std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_low_quality_leaves_out_a_tree_far_away() -> Result<()> {
+        use crate::lot_data::{demo, installed::vegetation::VerticalBillboard};
+        let mut server = AssetServer::new(Vfs::new(Vec::new())?, 1, 8 * 1024 * 1024)?;
+        server.register(move |_, key| {
+            let mut lods = demo::model(key)?.context("demo model")?;
+            lods.truncate(1);
+            let bounds = [[-1., 0., -1.], [1., 5., 1.]];
+            lods[0].vertical_billboard = Some(VerticalBillboard::of_bounds(bounds));
+            let model = ObjectModel {
+                lods,
+                radius: 5.,
+                fade: None,
+            };
+            Ok(LoadedAsset::new(model, 1))
+        })?;
+        let mut lot = demo::courtyard();
+        lot.objects.truncate(1);
+        lot.objects[0].position = [6., 0., 7.];
+        let objects = LotObjects::new(&lot, 32.)?;
+        let start = Instant::now();
+        let drawn = |quality: u8, metres: f32| -> Result<Option<f32>> {
+            let mut objects = objects.clone();
+            objects.set_tree_fading(TreeFading::default().with_quality(Some(quality)));
+            loop {
+                let assets = FrameAssets {
+                    server: &server,
+                    gpu: None,
+                    now: Instant::now(),
+                    fade: Some(Duration::ZERO),
+                    reflected: None,
+                };
+                let eye = Vec3::new(6. + metres, 0., 7.);
+                let (frame, _) = objects.update_visible(assets, eye, None, None, |_| true);
+                if !frame.models.is_empty() {
+                    let group = frame.groups.first();
+                    return Ok(group.map(|group| group.instances[0].opacity));
+                }
+                ensure!(start.elapsed() < Duration::from_secs(5), "never loaded");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        assert_eq!(drawn(1, 190.)?, Some(1.));
+        assert!((drawn(1, 210.)?.context("gone too soon")? - 0.5).abs() < 1e-3);
+        assert_eq!(drawn(1, 230.)?, None);
+        for quality in 2..=4 {
+            assert_eq!(drawn(quality, 1000.)?, Some(1.));
         }
         Ok(())
     }

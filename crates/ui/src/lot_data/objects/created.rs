@@ -118,7 +118,21 @@ impl LotObjects {
         // The plants of a group come in the order of the file, then those that
         // joined it in play, which have no placement there.
         let mut numbers = BTreeMap::new();
+        // The plants of a group follow each other, and a town has thousands
+        // that are no placements of this lot.
+        let mut last = None;
         for node in nodes {
+            let (_, has_placement) = *last.insert(
+                last.filter(|&(guid, _)| guid == node.guid)
+                    .unwrap_or_else(|| {
+                        let first = (node.guid, 0);
+                        (node.guid, self.authored_indices.contains_key(&first))
+                    }),
+            );
+            if !has_placement {
+                created.push(node);
+                continue;
+            }
             let number = numbers.entry(node.guid).or_insert(0);
             let key = (node.guid, *number);
             *number += 1;
@@ -131,7 +145,7 @@ impl LotObjects {
                     self.wall_objects.place(p.id, p.key, p.stand());
                 }
             } else {
-                created.push(*node);
+                created.push(node);
             }
         }
         for (index, origin) in previous {
@@ -145,9 +159,11 @@ impl LotObjects {
             .map(|p| p.id)
             .max()
             .unwrap_or(0);
-        self.live_parents.extend(
-            (nodes.iter()).filter_map(|node| Some((base.checked_add(node.handle)?, node.parent))),
-        );
+        // No saved parent has one of these IDs, so only a parent has to be kept.
+        self.live_parents.extend(nodes.iter().filter_map(|node| {
+            let parent = node.parent?;
+            Some((base.checked_add(node.handle)?, Some(parent)))
+        }));
         if nodes.len() == self.created_count
             && self.placements[authored..]
                 .iter()
