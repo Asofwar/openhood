@@ -584,6 +584,8 @@ pub struct LotFrameStatus {
     pub object_nodes_pending: bool,
     /// Failed model or texture loads for detail objects submitted by this lot.
     pub detail_load_failures: usize,
+    /// Objects left out of this frame because the memory had no room for their model.
+    pub waiting_for_memory: usize,
     /// Delay until a material animation, reflection probe, or shadow caster needs a redraw.
     pub next_animation_frame: Option<std::time::Duration>,
     /// Whether this frame samples a captured exterior probe.
@@ -2337,7 +2339,7 @@ pub use created_models::CreatedModel;
 pub use floor_marks::FloorTile;
 pub use indicators::SlotModel;
 pub use near_land::{LandJob, LandPiece};
-pub use photo::PhotoView;
+pub use photo::{PhotoView, PictureWait};
 use picking::Surface;
 pub use picking::{SceneHit, SceneHitKind};
 
@@ -4157,6 +4159,11 @@ impl OpenLot {
             match state {
                 ObjectStatus::Loading => status.loading += 1,
                 ObjectStatus::Hidden => status.hidden += 1,
+                ObjectStatus::Waiting(error) => {
+                    status.waiting_for_memory += 1;
+                    status.detail_load_failures += 1;
+                    status.issues.push(format!("Object {id}: {error}"));
+                }
                 ObjectStatus::Missing(error) => {
                     if Some(id) == self.expected_missing {
                         status.expected_omissions += 1;
