@@ -586,25 +586,28 @@ fn a_model_names_the_boxes_and_the_range_of_its_fading() {
     let bounds = [[-4.; 3], [4.; 3]];
     assert_eq!(
         camera_fade(&model(0x102, &[corners(1., 2.)], 2, 0.)).unwrap(),
-        Some(CameraFade {
+        CameraFade {
             range: FadeRange::RabbitHole,
             bounds,
             boxes: vec![[[1.; 3], [2.; 3]]],
-        })
+        }
     );
     // Without boxes the bounds of the model count.
-    for (kind, range) in [(1, FadeRange::From(7.)), (3, FadeRange::Object)] {
+    for (version, kind, range) in [
+        (0x102, 1, FadeRange::From(7.)),
+        (0x102, 3, FadeRange::Object),
+        (0x102, 0, FadeRange::Unset),
+        (0x102, 4, FadeRange::Unset),
+        (0x100, 2, FadeRange::Unset),
+    ] {
         assert_eq!(
-            camera_fade(&model(0x102, &[], kind, 7.)).unwrap(),
-            Some(CameraFade {
+            camera_fade(&model(version, &[], kind, 7.)).unwrap(),
+            CameraFade {
                 range,
                 bounds,
                 boxes: vec![bounds],
-            })
+            }
         );
-    }
-    for (version, kind) in [(0x102, 0), (0x102, 4), (0x100, 2)] {
-        assert_eq!(camera_fade(&model(version, &[], kind, 7.)).unwrap(), None);
     }
 }
 
