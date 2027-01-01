@@ -1,6 +1,6 @@
 use super::*;
 use crate::saved_camera::{
-    CameraBoundsV4, CameraRaise, ManualCameraView, SavedCameraScene, SavedCameraView,
+    CameraBoundsV5, CameraRaise, ManualCameraView, SavedCameraScene, SavedCameraView,
     ScreenCameraPlanes,
 };
 use crate::{
@@ -484,7 +484,7 @@ fn rest(scene: &SavedCameraScene) -> SavedCameraView {
 #[test]
 #[allow(unsafe_code)]
 fn the_height_for_a_roof_stays_apart_from_the_view_of_the_player() -> Result<()> {
-    use crate::saved_native_reader::{ambience::openhood_camera_bounds_v4, camera};
+    use crate::saved_native_reader::{ambience::openhood_camera_bounds_v5, camera};
     with_world(5, |_| {
         tune_camera();
         let go = || {
@@ -509,8 +509,8 @@ fn the_height_for_a_roof_stays_apart_from_the_view_of_the_player() -> Result<()>
         let ground = low.target[1];
         assert!(scene.raised.height > 0.1, "{scene:?}");
         // The window asks for the same height, so nothing jumps.
-        let mut bounds = CameraBoundsV4::default();
-        assert_eq!(openhood_camera_bounds_v4(Some(&low), Some(&mut bounds)), 1);
+        let mut bounds = CameraBoundsV5::default();
+        assert_eq!(openhood_camera_bounds_v5(Some(&low), Some(&mut bounds)), 1);
         assert!((bounds.roof - scene.raised.height).abs() < 0.002);
 
         // The player turned the view, and a command of the scripts goes on

@@ -58,6 +58,30 @@ pub fn paint_viewport(ui: &egui::Ui, rect: egui::Rect, id: egui::TextureId) {
 /// Handles camera input only while the viewport is hovered or focused. Returns
 /// whether the camera walked, which takes its target along.
 pub fn lot_camera_input(ui: &egui::Ui, response: &egui::Response, camera: &mut LotCamera) -> bool {
+    turn_and_zoom(ui, response, camera);
+    let [right, up, forward] = walk_keys(ui, response);
+    if [right, up, forward] == [0.; 3] {
+        return false;
+    }
+    let meters = ui.input(|input| {
+        let speed = if input.modifiers.shift { 16. } else { 6. };
+        walk_seconds(input) * speed
+    });
+    camera.walk(right, up, forward, meters);
+    ui.ctx().request_repaint();
+    true
+}
+
+/// The time a walk goes on in this frame. It has no lower limit, or the way would
+/// grow with the frame rate. After a longer frame than 0.5 s the original drops
+/// the rest. egui gives the first frame after a rest 1/60 s.
+pub fn walk_seconds(input: &egui::InputState) -> f32 {
+    input.stable_dt.min(0.5)
+}
+
+/// Turns the camera with a drag and moves it with the wheel. A press gives the
+/// viewport the focus.
+pub fn turn_and_zoom(ui: &egui::Ui, response: &egui::Response, camera: &mut LotCamera) {
     if response.clicked() || response.drag_started() {
         response.request_focus();
     }
@@ -70,25 +94,23 @@ pub fn lot_camera_input(ui: &egui::Ui, response: &egui::Response, camera: &mut L
         // egui makes 40 points of a click.
         camera.wheel(scroll / 40.);
     }
-    if response.has_focus() {
-        use egui::Key;
-        let (right, up, forward, distance) = ui.input(|input| {
-            let active = |key| input.key_down(key) || input.key_pressed(key);
-            let either = |[letter, arrow]: [_; 2]| f32::from(active(letter) || active(arrow));
-            let axis = |positive, negative| either(positive) - either(negative);
-            let speed = if input.modifiers.shift { 16. } else { 6. };
-            (
-                axis([Key::D, Key::ArrowRight], [Key::A, Key::ArrowLeft]),
-                axis([Key::E; 2], [Key::Q; 2]),
-                axis([Key::W, Key::ArrowUp], [Key::S, Key::ArrowDown]),
-                input.stable_dt.clamp(1. / 120., 0.055) * speed,
-            )
-        });
-        if right != 0. || up != 0. || forward != 0. {
-            camera.walk(right, up, forward, distance);
-            ui.ctx().request_repaint();
-            return true;
-        }
+}
+
+/// Where the held keys walk, right, up and forward, while the viewport has the
+/// focus.
+pub fn walk_keys(ui: &egui::Ui, response: &egui::Response) -> [f32; 3] {
+    use egui::Key;
+    if !response.has_focus() {
+        return [0.; 3];
     }
-    false
+    ui.input(|input| {
+        let active = |key| input.key_down(key) || input.key_pressed(key);
+        let either = |[letter, arrow]: [_; 2]| f32::from(active(letter) || active(arrow));
+        let axis = |positive, negative| either(positive) - either(negative);
+        [
+            axis([Key::D, Key::ArrowRight], [Key::A, Key::ArrowLeft]),
+            axis([Key::E; 2], [Key::Q; 2]),
+            axis([Key::W, Key::ArrowUp], [Key::S, Key::ArrowDown]),
+        ]
+    })
 }

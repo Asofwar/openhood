@@ -187,7 +187,7 @@ pub const GET_GROUND_IN_VIEW_SYMBOL_V1: &[u8] = b"openhood_ground_in_view_v1\0";
 /// What holds the window's own camera, by the tuning of the main camera.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
-pub struct CameraBoundsV4 {
+pub struct CameraBoundsV5 {
     /// Nearest and farthest distance to the target. Both are the distance of
     /// the map while the view is there or on its way.
     pub distances: [f32; 2],
@@ -203,14 +203,22 @@ pub struct CameraBoundsV4 {
     pub roof: f32,
     /// The spring that moves it there, see [`CameraRaise::toward`].
     pub spring: [f32; 3],
-    /// How fast the mouse at the edge of the screen moves this view, alone and
-    /// with Shift, in metres a second. Zeros while the option is off.
+    /// How the keys walk this view: metres a second alone and with Shift, by
+    /// how much they grow at the distance of this view, and what is left of the
+    /// speed a second after the last input. Zero stops the view at once.
+    pub walk: [f32; 4],
+    /// Whether this is the rule of the main camera, where each axis adds its
+    /// own speed. Otherwise a diagonal is as fast as one axis.
+    pub main: u32,
+    /// The speeds of the mouse at the edge of the screen, alone and with Shift.
+    /// The growth and the rest are those of `walk`. Zeros when it is off.
     pub edge: [f32; 2],
 }
 
-impl Default for CameraBoundsV4 {
+impl Default for CameraBoundsV5 {
     /// The distances and the wheel of the scripts before any tuning. Their slopes depend on
     /// the distance, so a view without tuning only stays off the vertical.
+    /// The speeds of the walk are our own.
     fn default() -> Self {
         Self {
             distances: [2.5, 30.],
@@ -219,15 +227,17 @@ impl Default for CameraBoundsV4 {
             lowest: f32::NEG_INFINITY,
             roof: 0.,
             spring: [30., 10., 0.3],
+            walk: [6., 16., 1., 0.],
+            main: 0,
             edge: [0.; 2],
         }
     }
 }
 
 /// Writes the bounds of a camera at this world pose. Returns 1, or 0 without a world.
-pub type GetCameraBoundsV4 =
-    extern "system" fn(Option<&SavedCameraView>, Option<&mut CameraBoundsV4>) -> i32;
-pub const GET_CAMERA_BOUNDS_SYMBOL_V4: &[u8] = b"openhood_camera_bounds_v4\0";
+pub type GetCameraBoundsV5 =
+    extern "system" fn(Option<&SavedCameraView>, Option<&mut CameraBoundsV5>) -> i32;
+pub const GET_CAMERA_BOUNDS_SYMBOL_V5: &[u8] = b"openhood_camera_bounds_v5\0";
 
 pub type GetWallCutawayFocusV1 = extern "C" fn() -> WallCutawayFocus;
 

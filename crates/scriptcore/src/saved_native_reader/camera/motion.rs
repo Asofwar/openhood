@@ -142,17 +142,27 @@ pub(in crate::saved_native_reader) fn wheel(t: &[f32]) -> Option<[f32; 3]> {
         .then_some(wheel)
 }
 
-/// How fast the mouse at the edge of the screen moves a view at `distance`,
-/// alone and with Shift, in metres a second.
-pub(in crate::saved_native_reader) fn edge(t: &[f32], distance: f32) -> Option<[f32; 2]> {
+/// How the player walks a view at `distance`, see `CameraBoundsV5::walk` and
+/// `CameraBoundsV5::edge`. The keys and the edge of the screen have speeds of
+/// their own. Unusable ones of the keys give way to ours, those of the edge
+/// turn only the edge off.
+pub(in crate::saved_native_reader) fn walk(
+    t: &[f32],
+    distance: f32,
+) -> Option<([f32; 4], [f32; 2])> {
     if t.len() != 95 || t[49] <= 0. || t[52] <= t[49] {
         return None;
     }
-    let growth = (t[43] - 1.) / (t[52] - t[49]);
-    let edge = [t[6], t[7]].map(|speed| speed * (1. + growth * (distance - t[49])));
-    edge.iter()
-        .all(|v| v.is_finite() && *v > 0.)
-        .then_some(edge)
+    let growth = 1. + (t[43] - 1.) / (t[52] - t[49]) * (distance - t[49]);
+    if !(growth.is_finite() && growth > 0.) {
+        return None;
+    }
+    let usable = |speeds: &[f32; 2]| speeds.iter().all(|v| v.is_finite() && *v >= 0.);
+    let [alone, shift] = Some([t[0], t[1]]).filter(usable).unwrap_or([6., 16.]);
+    let edge = Some([t[6], t[7]]).filter(usable).unwrap_or_default();
+    // A speed that would never fade stops at once instead.
+    let left = Some(t[40]).filter(|v| (0.0..1.).contains(v)).unwrap_or(0.);
+    Some(([alone, shift, growth, left], edge))
 }
 
 /// Returns whether the player has left the followed object, and an arrival at
@@ -292,9 +302,11 @@ mod tests {
 
     /// The tuning of the installed game.
     #[test]
-    fn the_edge_of_the_screen_moves_a_far_view_faster() {
+    fn a_walk_moves_a_far_view_faster() {
         let mut t = [0.; 95];
-        (t[6], t[7], t[43], t[49], t[52]) = (3.5, 10., 50., 3.125, 750.);
+        (t[0], t[1], t[40]) = (3.5, 10., 0.015);
+        (t[6], t[7]) = (2.5, 5.);
+        (t[43], t[49], t[52]) = (50., 3.125, 750.);
         for (distance, slow) in [
             (3.125, 3.5),
             (10., 5.08),
@@ -302,13 +314,27 @@ mod tests {
             (110., 28.04),
             (750., 175.),
         ] {
-            let [alone, shift] = edge(&t, distance).unwrap();
-            assert!((alone - slow).abs() < 0.01, "{distance}: {alone}");
-            assert!((shift - alone * 10. / 3.5).abs() < 1e-3, "{shift}");
+            let ([alone, shift, growth, left], edge) = walk(&t, distance).unwrap();
+            assert!((alone * growth - slow).abs() < 0.01, "{distance}: {growth}");
+            assert_eq!((alone, shift, left), (3.5, 10., 0.015));
+            assert_eq!(edge, [2.5, 5.]);
         }
-        assert!(edge(&t, f32::NAN).is_none());
-        t[52] = t[49];
-        assert!(edge(&t, 10.).is_none());
+        assert!(walk(&t, f32::NAN).is_none());
+        let with = |index: usize, value: f32| {
+            let mut t = t;
+            t[index] = value;
+            walk(&t, 3.125)
+        };
+        assert!(with(52, t[49]).is_none());
+        // No rest of the speed changes the speeds themselves.
+        for left in [0., 1., 2., -1., f32::NAN] {
+            let stops = ([3.5, 10., 1., 0.], [2.5, 5.]);
+            assert_eq!(with(40, left), Some(stops), "{left}");
+        }
+        // Nor do the speeds of the keys and of the edge change each other.
+        assert_eq!(with(0, 0.), Some(([0., 10., 1., 0.015], [2.5, 5.])));
+        assert_eq!(with(0, -1.), Some(([6., 16., 1., 0.015], [2.5, 5.])));
+        assert_eq!(with(6, -1.), Some(([3.5, 10., 1., 0.015], [0.; 2])));
     }
 
     #[test]

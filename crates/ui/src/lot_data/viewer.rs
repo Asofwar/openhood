@@ -413,9 +413,13 @@ impl LotCamera {
 
     /// Walks in the horizontal camera basis and moves up or down in world space.
     pub fn walk(&mut self, right: f32, up: f32, forward: f32, meters: f32) {
+        self.eye += self.way([right, up, forward]).normalize_or_zero() * meters;
+    }
+
+    /// The way right, up and forward in the basis of [`Self::walk`].
+    pub fn way(&self, [right, up, forward]: [f32; 3]) -> Vec3 {
         let heading = Vec3::new(self.yaw.sin(), 0., self.yaw.cos());
-        let travel = heading * forward + heading.cross(Vec3::Y) * right + Vec3::Y * up;
-        self.eye += travel.normalize_or_zero() * meters;
+        heading * forward + heading.cross(Vec3::Y) * right + Vec3::Y * up
     }
 
     /// Makes [`Self::look`] and [`Self::wheel`] keep the target within these limits.
@@ -3163,6 +3167,11 @@ impl OpenLot {
     /// Rotates a world-space velocity into lot coordinates without applying translation.
     pub fn world_vector_to_lot(&self, world: Vec3) -> Vec3 {
         Quat::from_rotation_y(-self.probe_yaw) * world
+    }
+
+    /// The way back from [`Self::world_vector_to_lot`].
+    pub fn lot_vector_to_world(&self, local: Vec3) -> Vec3 {
+        Quat::from_rotation_y(self.probe_yaw) * local
     }
 
     /// Applies the active floor's world-space cutaway point in the same
