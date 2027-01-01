@@ -197,15 +197,15 @@ fn floor_mask_size_and_offset_follow_catalog_version() {
 
 /// One directed wall cutout segment in catalog coordinates.
 ///
-/// TS3W reads the fifth word as a mode, not as a level offset: the cutout applies on
-/// the object's own level. Four doors of the installed catalogs, those of the
-/// stables, repeat their rows with mode 1 behind those with mode 0. All other rows
-/// have mode 0.
+/// The original adds the fifth word to the object's level. Four doors of the installed
+/// catalogs, those of the stables, are taller than a storey: behind the rows of their
+/// own level they repeat them with storey 1, whose masks open the foot of the wall
+/// above. All other rows have storey 0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectedWallCutout {
     pub start: [f32; 2],
     pub end: [f32; 2],
-    pub mode: u32,
+    pub storey: i32,
     pub mask_key_index: u32,
     /// The wall mask resolved from the key index, if it names a resource.
     pub mask: Option<Tgi>,
@@ -390,7 +390,7 @@ fn a_wall_mask_keeps_its_width_on_a_diagonal() {
     let cut = |start, end| DirectedWallCutout {
         start,
         end,
-        mode: 0,
+        storey: 0,
         mask_key_index: 1,
         mask: None,
     };
@@ -791,12 +791,12 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
             if !start.into_iter().chain(end).all(f32::is_finite) {
                 return Err(Error::Invalid("wall cutout coordinates"));
             }
-            let mode = row.word()?;
+            let storey = row.word()? as i32;
             let mask_key_index = row.word()?;
             Ok(DirectedWallCutout {
                 start,
                 end,
-                mode,
+                storey,
                 mask_key_index,
                 mask: lookup(&keys, mask_key_index as usize).ok().flatten(),
             })
