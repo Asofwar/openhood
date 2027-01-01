@@ -107,7 +107,7 @@ fn installed_sharp_tiles_meet_each_other_and_the_distant_ones() -> Result<()> {
         Some(world) => world.into(),
         None => sunset_valley()?,
     };
-    let load = |tile: [u32; 2]| -> Result<[PreparedMesh; 2]> {
+    let load = |tile: [u32; 2]| -> Result<([PreparedMesh; 2], Rim)> {
         let ground = WorldGround {
             world: world.clone(),
             lot_origin: [0.; 2],
@@ -119,23 +119,40 @@ fn installed_sharp_tiles_meet_each_other_and_the_distant_ones() -> Result<()> {
         let chunk = world_mesh::load(&world, &ground, 0., &[tile], WorldMeshLevels::Both)?
             .pop()
             .context("no tile")?;
-        Ok([
+        let meshes = [
             chunk.dense.context("dense")?,
             chunk.sparse.context("sparse")?,
-        ])
+        ];
+        Ok((meshes, chunk.rim))
     };
+    // Metres where the sharp ground stands off its distant neighbour, as authored and joined.
+    let mut steps = [0; 2];
     // The largest step between the surfaces, the open metres and all metres.
     let mut seams = [(0f32, 0, 0); 2];
     for x in 2..6 {
         for z in 2..6 {
             let tile = [x * 256, z * 256];
-            let [dense, _] = load(tile)?;
+            let ([dense, _], rim) = load(tile)?;
             for axis in [0, 2] {
                 let mut other = tile;
                 other[axis / 2] += 256;
                 let at = other[axis / 2] as f32;
                 let mine = border(&dense, axis, at);
-                for (seam, other) in seams.iter_mut().zip(load(other)?) {
+                let (others, _) = load(other)?;
+                let ([mut joined, _], _) = load(tile)?;
+                rim.level(
+                    distant_neighbours(tile, |tile| tile == other),
+                    &mut joined.vertices,
+                );
+                let distant = border(&others[1], axis, at);
+                for (steps, mine) in steps.iter_mut().zip([&mine, &border(&joined, axis, at)]) {
+                    *steps += (mine.iter().zip(&distant))
+                        .filter(|(mine, other)| {
+                            matches!((mine, other), (Some(a), Some(b)) if (a[1] - b[1]).abs() > 0.05)
+                        })
+                        .count();
+                }
+                for (seam, other) in seams.iter_mut().zip(others) {
                     for pair in mine.iter().zip(border(&other, axis, at)) {
                         let (Some([low, high]), Some([other_low, other_high])) = pair else {
                             continue;
@@ -149,6 +166,8 @@ fn installed_sharp_tiles_meet_each_other_and_the_distant_ones() -> Result<()> {
         }
     }
     eprintln!("sharp and distant neighbours, (step, open, all): {seams:?}");
+    eprintln!("metres with a step to a distant neighbour, (authored, joined): {steps:?}");
+    assert!(steps[1] * 50 < steps[0], "{steps:?}");
     for (_, open, all) in seams {
         assert!(all > 32 * 200, "only {all} metres of border");
         assert_eq!(open, 0, "{seams:?}");

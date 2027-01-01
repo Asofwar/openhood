@@ -22,7 +22,7 @@ use oh_render::{
         PendingSceneTiming, PrecipitationDraw, PreparedMesh, PreparedTexture, PreviewRenderer,
         RenderTarget, SceneBatches, SceneLight, SceneMirror, SceneProbe, SceneRenderer,
         SeaMaterialSource, SeaProfile, SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer,
-        TerrainShadowCamera, TerrainShadowFrame, ViewFrustum, WorldFarTerrainSource,
+        TerrainShadowCamera, TerrainShadowFrame, Vertex, ViewFrustum, WorldFarTerrainSource,
         WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
     },
     terrain::{self, Paint},
@@ -34,6 +34,7 @@ use oh_world::lot_detail::Status as LotDetailStatus;
 use super::{
     demo, installed,
     installed::{
+        land_rim::{distant_neighbours, Rim},
         lot_context,
         terrain_lod::TerrainLod,
         world_ground::{CameraPaint, WorldGround},
@@ -85,6 +86,15 @@ struct WorldContextMesh {
     lot: Option<u64>,
     /// The tile that this distant land covers.
     tile: Option<[u32; 2]>,
+    border: Option<Border>,
+}
+
+/// The border of a sharp mesh, which follows the detail of the tiles around it.
+struct Border {
+    rim: Rim,
+    vertices: Vec<Vertex>,
+    /// The distant neighbours that the mesh on the GPU has been made for.
+    distant: u8,
 }
 
 struct SeaSurface {
@@ -134,6 +144,11 @@ struct ExteriorTerrainChunk {
 }
 
 impl ExteriorTerrainChunk {
+    /// Whether the tile shows its sharp mesh.
+    fn is_sharp(&self, near: bool) -> bool {
+        self.dense.is_some() && (near || self.sparse.is_none())
+    }
+
     fn batch(
         &self,
         near: bool,
@@ -168,7 +183,34 @@ impl WorldContextMesh {
             bounds,
             lot: None,
             tile: None,
+            border: None,
         }
+    }
+
+    /// Lets the border of a sharp mesh move.
+    fn with_rim(mut self, prepared: &PreparedMesh, rim: Rim) -> Self {
+        if let Some([low, high]) = rim.heights() {
+            self.bounds[0][1] = self.bounds[0][1].min(low);
+            self.bounds[1][1] = self.bounds[1][1].max(high);
+            self.border = Some(Border {
+                rim,
+                vertices: prepared.vertices.clone(),
+                distant: 0,
+            });
+        }
+        self
+    }
+
+    /// Joins the border to the given distant neighbours.
+    fn level(&mut self, device: &wgpu::Device, distant: u8) -> Result<()> {
+        if let Some(border) = &mut self.border {
+            if border.distant != distant {
+                border.rim.level(distant, &mut border.vertices);
+                self.mesh.replace_vertices(device, &border.vertices)?;
+                border.distant = distant;
+            }
+        }
+        Ok(())
     }
 
     fn batch_if_visible(&self, visible: impl Fn([[f32; 3]; 2]) -> bool) -> Option<StaticBatch<'_>> {
@@ -1697,7 +1739,7 @@ fn prepare_exterior_terrain(
     local: &GpuMesh,
     budget: usize,
 ) -> Result<(Vec<ExteriorTerrainChunk>, usize)> {
-    let chunks = world_mesh::load(&ground.world, ground, origin_y, origins, levels)?;
+    let mut chunks = world_mesh::load(&ground.world, ground, origin_y, origins, levels)?;
     ensure!(
         !chunks.is_empty()
             && chunks
@@ -1730,12 +1772,14 @@ fn prepare_exterior_terrain(
         Ok(WorldContextMesh::new(mesh, prepared))
     };
     let meshes = chunks
-        .iter()
+        .iter_mut()
         .map(|chunk| {
+            let rim = std::mem::take(&mut chunk.rim);
+            let sharp = |mesh| Ok::<_, anyhow::Error>(upload(mesh)?.with_rim(mesh, rim));
             Ok(ExteriorTerrainChunk {
                 tile: chunk.origin,
                 sparse: chunk.sparse.as_ref().map(upload).transpose()?,
-                dense: chunk.dense.as_ref().map(upload).transpose()?,
+                dense: chunk.dense.as_ref().map(sharp).transpose()?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1942,14 +1986,14 @@ fn prepare_streets(
         bytes <= budget,
         "streets exceed the remaining world context budget"
     );
-    let chunks = upload_streets((device, queue), preview, &streets)?;
+    let chunks = upload_streets((device, queue), preview, streets)?;
     Ok(Some((chunks, bytes)))
 }
 
 fn upload_streets(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
-    streets: &installed::roads::PreparedRoads,
+    streets: installed::roads::PreparedRoads,
 ) -> Result<Vec<ExteriorTerrainChunk>> {
     let materials = preview.upload_images(device, queue, &streets.textures);
     let assignments: Vec<_> = (0..streets.textures.len()).map(Some).collect();
@@ -1957,12 +2001,13 @@ fn upload_streets(
         let mesh = preview.upload(device, prepared, &materials, &assignments)?;
         Ok(WorldContextMesh::new(mesh, prepared))
     };
-    (streets.chunks.iter())
+    (streets.chunks.into_iter())
         .map(|chunk| {
+            let sharp = |mesh| Ok::<_, anyhow::Error>(upload(mesh)?.with_rim(mesh, chunk.rim));
             Ok(ExteriorTerrainChunk {
                 tile: chunk.tile,
                 sparse: chunk.sparse.as_ref().map(upload).transpose()?,
-                dense: chunk.dense.as_ref().map(upload).transpose()?,
+                dense: chunk.dense.as_ref().map(sharp).transpose()?,
             })
         })
         .collect()
@@ -3203,6 +3248,15 @@ impl OpenLot {
             .map(|selection| selection.update(gpu.1, &self.terrain, camera));
         if let Some(land) = self.near_land.as_mut().filter(|_| !cas) {
             land.look(camera);
+        }
+        if !cas {
+            near_land::level_land(
+                gpu.0,
+                (&mut self.exterior_terrain, &mut self.streets),
+                world_terrain_near_chunks.unwrap_or_default(),
+                &self.distant_terrain,
+                self.near_land.as_mut(),
+            )?;
         }
         let uses_distant_terrain = !cas
             && options.light.shadows

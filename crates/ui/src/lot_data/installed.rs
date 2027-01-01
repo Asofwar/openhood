@@ -20,6 +20,7 @@ mod attachments;
 pub(super) mod daylight;
 pub(super) mod fences;
 pub(super) mod finishes;
+pub(super) mod land_rim;
 pub(super) mod lot_context;
 pub(super) mod lot_paint;
 pub(super) mod openings;
