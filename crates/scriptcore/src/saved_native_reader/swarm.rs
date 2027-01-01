@@ -11,6 +11,7 @@ use oh_world::{
 };
 pub(super) mod attachment;
 mod beam;
+mod decal;
 mod emitter;
 pub(super) mod graph;
 #[cfg(test)]
@@ -1136,6 +1137,7 @@ fn snapshot_frame() -> Option<PublishedFrame> {
     {
         let readers = READERS.lock().ok()?;
         let reader = readers.active.as_ref()?;
+        let mut decals = Vec::new();
         for guid in &reader.particle_scene.mosaics {
             let actor = reader
                 .particle_scene
@@ -1200,6 +1202,10 @@ fn snapshot_frame() -> Option<PublishedFrame> {
             });
             for (source, particle) in drawables {
                 let draw = particle.draw;
+                if particle.decal {
+                    decals.push((guid, source, particle));
+                    continue;
+                }
                 if let Some(transform) = particle.model {
                     models.push(ParticleModelPacketV1 {
                         owner: guid,
@@ -1283,6 +1289,9 @@ fn snapshot_frame() -> Option<PublishedFrame> {
                     particle.batch_id,
                 ));
             }
+        }
+        if !decals.is_empty() {
+            incomplete |= decal::lay(reader, &decals, &mut snapshot).is_none();
         }
         if !snapshot.is_empty() {
             reader.particle_scene.traced.get_or_init(|| {

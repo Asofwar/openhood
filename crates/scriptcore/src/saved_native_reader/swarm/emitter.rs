@@ -1057,6 +1057,7 @@ impl Emitter {
             visit(
                 source,
                 ParticleDrawable {
+                    decal: false,
                     batch_id: self.batch_id,
                     override_set: Some(e.override_set),
                     sort_center,

@@ -342,6 +342,7 @@ impl Beam {
             visit(
                 source,
                 ParticleDrawable {
+                    decal: false,
                     batch_id: -1,
                     override_set: Some(row.trailing),
                     sort_center,
