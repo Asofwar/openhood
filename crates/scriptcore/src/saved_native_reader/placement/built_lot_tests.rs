@@ -599,7 +599,6 @@ fn level(lot: u64, tool: u32, [start, end]: [[f32; 3]; 2]) -> bool {
         trail: &[],
         width: None,
         softness: None,
-        elapsed_ms: 0.,
     };
     tool_edit::terrain(lot, stroke)
 }

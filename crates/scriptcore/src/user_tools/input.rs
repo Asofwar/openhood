@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+pub(crate) use pointer::hold;
 pub(crate) use pointer::{mouse, preview_target};
 
 pub(crate) const EMPTY: Tgi = Tgi {
@@ -139,6 +141,7 @@ pub(crate) fn advance() {
     if let Some(code) = code {
         super::generic_with_product(100 + (code & 1), 0, 0, 0, 0);
     }
+    pointer::hold(Instant::now());
 }
 
 fn brush_index(id: u32) -> Option<usize> {
@@ -156,7 +159,10 @@ struct Capture {
     origin: Option<pointer::Hit>,
     last: Option<pointer::Hit>,
     path: Vec<[f32; 3]>,
-    began: Option<Instant>,
+    /// What of the path the paint on the screen has.
+    painted: tool_edit::Painted,
+    /// When the held brush changes the ground again.
+    step: Option<Instant>,
     validity: Option<(u64, bool, bool)>,
     snap: Option<(u64, oh_world::native_objects::NativeTransform)>,
     /// The slot that a key chose, while the pointer stays at this hit.
@@ -226,6 +232,7 @@ impl Tool {
 
     pub(super) fn close(self, cancelled: bool) {
         tool_edit::preview::clear();
+        tool_edit::ground::clear();
         cursor::remove(self.cursor);
         if self.choice.id == 4 {
             let previous = hand::release();

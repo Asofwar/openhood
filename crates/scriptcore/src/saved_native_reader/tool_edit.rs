@@ -16,6 +16,7 @@ use std::{ffi::c_void, ptr};
 mod blueprint;
 mod gesture;
 mod grid;
+pub(crate) mod ground;
 mod history;
 #[cfg(test)]
 pub(crate) mod mouse_tests;
@@ -24,7 +25,7 @@ mod parcel;
 pub(crate) mod preview;
 pub(super) mod scene;
 pub(super) mod structure;
-pub(crate) use super::lot_terrain::tools::{brush, brush_ready, on_ground, Stroke};
+pub(crate) use super::lot_terrain::tools::{brush, brush_ready, on_ground, Painted, Stroke};
 #[cfg(test)]
 pub(super) use gesture::try_build;
 pub(crate) use gesture::{build, finish_area, roof_selection, Gesture};

@@ -391,7 +391,6 @@ fn level_lot(height: f32) -> bool {
         trail: &[],
         width: None,
         softness: None,
-        elapsed_ms: 0.,
     };
     tool_edit::terrain(ID, stroke)
 }
@@ -954,7 +953,19 @@ fn a_brush_shows_its_width_and_state_on_the_ground() -> Result<()> {
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _resources = mount_saved_world(Arc::new(package(false)?), None, None)?;
+    let own = |type_id| Tgi {
+        type_id,
+        group: 0,
+        instance: ID,
+    };
+    // A lot without paint: version 14 and no layer, version 3 and no key.
+    let paints = [14_u32, 0, u32::MAX, 0, 0];
+    let paints = paints.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let more = vec![
+        (own(types::LOT_TERRAIN_LAYERS), paints),
+        (own(types::LOT_KEYS), vec![3, 0, 0, 0, 0, 0, 0]),
+    ];
+    let _resources = mount_saved_world(Arc::new(package_with(false, -1., more)?), None, None)?;
     let _reader = mount()?;
     set_height(ID, 3., 2., 6.);
     set_height(ID, 2., 3., 4.5);
@@ -1029,12 +1040,101 @@ fn a_brush_shows_its_width_and_state_on_the_ground() -> Result<()> {
     ));
     message(79_094_705, 0.);
     let before = [1., 2., 3., 4., 5.].map(|x| level_height(x, 2., 0));
+    let package = || save_resource_scope::active_package().unwrap().unwrap();
+    let undos = || {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        reader.tool_history.visible_counts(reader.play_mode, false)
+    };
+    // The heights that the scene gets, as the app asks for them every frame.
+    let mut revision = 0;
+    let mut seen = [0.; 42];
+    let mut look = || {
+        let next = copy(revision, &mut seen);
+        let fresh = next != revision;
+        revision = next;
+        (fresh, seen)
+    };
+    let middle = 2 * (SIZE[0] as usize + 1) + 3;
+    let (_, still) = look();
+    let base = package();
+    let recorded = undos();
+    // Steps are due at times that the test gives, not at those of the clock.
+    let mut now = std::time::Instant::now();
+    let mut hold = || {
+        now += std::time::Duration::from_secs(3600);
+        user_tools::input::hold(now);
+    };
+
     pointer(0, [3., 2.]);
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    let mut last = look();
+    assert!(
+        last.1[middle] > still[middle],
+        "the press is the first step"
+    );
+    for _ in 0..3 {
+        hold();
+        let next = look();
+        assert!(next.1[middle] > last.1[middle], "every step is seen");
+        last = next;
+    }
+    // A step is not made before its time.
+    user_tools::input::hold(std::time::Instant::now());
+    assert!(!look().0);
+    assert!(Arc::ptr_eq(&base, &package()), "the save knows nothing yet");
+    assert_eq!(before, [1., 2., 3., 4., 5.].map(|x| level_height(x, 2., 0)));
+    assert_eq!(undos(), recorded);
+
     pointer(1, [3., 2.]);
+    assert_eq!(look().1, last.1, "the release adds no step");
     let after = [1., 2., 3., 4., 5.].map(|x| level_height(x, 2., 0));
     let changed: Vec<_> = (0..5).filter(|&i| before[i] != after[i]).collect();
     assert_eq!(changed, [1, 2, 3]);
+    assert_eq!(undos().0, recorded.0 + 1);
+    tool_edit::change_history(false);
+    assert_eq!(look().1, still, "one undo takes the whole stroke back");
+    assert_eq!(before, [1., 2., 3., 4., 5.].map(|x| level_height(x, 2., 0)));
+
+    // A lost pointer and another tool drop the stroke.
+    let base = package();
+    for end in 0..2 {
+        pointer(0, [3., 2.]);
+        hold();
+        assert_ne!(look().1, still);
+        if end == 0 {
+            pointer(3, [3., 2.]);
+        } else {
+            user_tools::on_close();
+        }
+        assert_eq!(look().1, still);
+        assert!(Arc::ptr_eq(&base, &package()));
+    }
+    // A stroke of paint shows a package of its own until the release.
+    let product = brush_product(18, PAINT, false);
+    let keys = [product, user_tools::input::EMPTY, user_tools::input::EMPTY];
+    assert!(user_tools::input::set(18, keys, None, 0));
+    pointer(0, [3., 2.]);
+    let first = tool_edit::ground::package(ID, &base);
+    pointer(2, [4., 2.]);
+    hold();
+    let second = tool_edit::ground::package(ID, &base);
+    let (Some(first), Some(second)) = (first, second) else {
+        anyhow::bail!("the paint is not seen during the stroke");
+    };
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert!(Arc::ptr_eq(&base, &package()));
+    pointer(1, [4., 2.]);
+    assert!(tool_edit::ground::package(ID, &package()).is_none());
+    let paint = |package: &Package| -> Result<Vec<_>> {
+        let edited = package.entries().iter().filter(|e| package.is_edited(e));
+        edited
+            .map(|e| Ok((e.tgi, package.read(e)?.into_owned())))
+            .collect()
+    };
+    assert!(
+        paint(&package())? == paint(&second)?,
+        "the release keeps what is seen"
+    );
     user_tools::shutdown_manager();
     assert!(marks().is_empty());
     pick::leave_scene();

@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Result};
 use oh_assets::swarm::LoadedParticleEffect;
-use oh_formats::lot::floors::HeightGrid;
+use oh_dbpf::Package;
+use oh_formats::lot::floors::{height_grid_key, HeightGrid};
 use oh_formats::swarm::{ComponentPlacement, Decal as Row, ParticleDraw, ParticleEffect};
 use oh_world::particles::{ParticleDrawable, ParticlePose, RibbonQuad};
 
@@ -22,6 +23,7 @@ use crate::particle_frame::{
     ParticlePacketV1, ParticlePacketV2, ParticlePacketV3, ParticlePacketV4,
 };
 use crate::route_search::world_lot::{LotPoint, LotView};
+use crate::saved_native_reader::tool_edit::ground;
 
 /// The pictures that the ground of one lot takes. A further one is not made.
 const PER_LOT: usize = 4;
@@ -280,7 +282,9 @@ pub(super) fn lay(
             }
         }
         for (lot, list) in lots {
-            lay_on(lot, &list, eye, out).ok_or(crate::route_plan::Unsupported)?;
+            let shown = package.as_ref();
+            let shown = shown.and_then(|base| ground::package(lot.id, base));
+            lay_on(lot, shown.as_deref(), &list, eye, out).ok_or(crate::route_plan::Unsupported)?;
         }
         Ok(())
     })
@@ -289,11 +293,18 @@ pub(super) fn lay(
 
 fn lay_on(
     lot: &LotView,
+    shown: Option<&Package>,
     found: &[&Found<'_>],
     eye: [f32; 3],
     out: &mut SpritePackets,
 ) -> Option<()> {
-    let grid = lot.floor_grid().ok()?;
+    // A held brush raises the ground that is seen, and its mark goes with it.
+    let key = height_grid_key(lot.id);
+    let raised = shown.and_then(|package| package.stream(key).ok()?);
+    let grid = match &raised {
+        Some(raised) => HeightGrid::parse(raised).ok()?,
+        None => lot.floor_grid().ok()?,
+    };
     let layer = lot.layer(0)?;
     for (i, alpha) in merge(found) {
         let (guid, source, particle) = found[i];

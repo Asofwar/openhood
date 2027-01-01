@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{saved_native_reader::wall_placement, scene_pick::kind};
 use anyhow::{bail, ensure, Context, Result};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Hit {
@@ -53,7 +54,6 @@ struct Action {
     hit: Option<Hit>,
     start: Option<Hit>,
     path: Vec<[f32; 3]>,
-    elapsed_ms: f32,
     brush: Brush,
     turn: i32,
     dimensions: Option<[i32; 2]>,
@@ -86,10 +86,11 @@ impl Tool {
         match event {
             0 => {
                 capture.down = true;
-                capture.began = Some(std::time::Instant::now());
                 capture.origin = hit;
                 capture.active = hit.is_some();
                 capture.path.clear();
+                capture.painted = Default::default();
+                capture.step = None;
             }
             1 if capture.down || drop => {
                 capture.down = false;
@@ -138,9 +139,6 @@ impl Tool {
             single_sector: false,
             inventory: self.inventory,
             created: self.created,
-            elapsed_ms: capture
-                .began
-                .map_or(0., |t| t.elapsed().as_secs_f32() * 1000.),
         }
     }
 }
@@ -168,6 +166,40 @@ pub(super) fn refresh() {
     cursor::show(&action.choice, action.brush);
     // A move of the pointer names no reason either.
     let _ = action.show();
+}
+
+/// The time between two steps of a held brush, as in the original. Steps that
+/// a slow pass has missed are not made up for.
+const STEP: Duration = Duration::from_millis(50);
+
+/// Changes the ground below a held brush when its next step is due. The edit
+/// itself is made once, by the release.
+pub(crate) fn hold(now: Instant) {
+    let action = {
+        let Ok(mut holder) = MANAGER.lock() else {
+            return;
+        };
+        let Some(manager) = holder.as_mut() else {
+            return;
+        };
+        let Some(tool) = manager.active.as_mut() else {
+            return;
+        };
+        let Some(i) = brush_index(tool.choice.id) else {
+            return;
+        };
+        let capture = &mut tool.capture;
+        if !capture.active || capture.step.is_some_and(|due| now < due) {
+            return;
+        }
+        capture.step = Some(now + STEP);
+        let path = capture.path.clone();
+        let mut action = tool.action(manager.settings.brushes[i]);
+        action.path = path;
+        action
+    };
+    // The release names the reason of a stroke that changes nothing.
+    let _ = action.step();
 }
 
 /// The surface that a press begins on.
@@ -211,6 +243,9 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
     if event != 2 {
         // The end of a gesture makes the edit itself or none.
         tool_edit::preview::clear();
+    }
+    if matches!(event, 0 | 3) {
+        tool_edit::ground::clear();
     }
     let drop = event == 1 && choice.id == 4 && hand::drop_on_mouse_up();
     let action = {
@@ -440,6 +475,7 @@ impl Action {
     fn run(&self, event: u32, drop: bool) -> Result<()> {
         match (event, self.choice.id) {
             (0, 11) => self.design()?,
+            (0, 15 | 18 | 23) => hold(Instant::now()),
             (2, 4 | 19 | 20 | 28) => self.preview(),
             (2, _) => self.show()?,
             (1, 4 | 19 | 20 | 28) => self.hand(drop)?,
@@ -474,7 +510,8 @@ impl Action {
             }
             (1, 22) => self.eyedropper()?,
             (1, 1 | 2) => self.finish()?,
-            (1, 13..=15 | 18 | 23) => self.terrain()?,
+            (1, 13 | 14) => self.terrain()?,
+            (1, 15 | 18 | 23) => self.sculpt()?,
             (1, id) if id != 11 => bail!("the tool has no action on the lot"),
             _ => {}
         }
@@ -772,29 +809,60 @@ impl Action {
     }
 
     fn terrain(&self) -> Result<()> {
+        let (lot, stroke) = self.stroke()?;
+        ensure!(
+            tool_edit::terrain(lot, stroke),
+            "the terrain did not change"
+        );
+        Ok(())
+    }
+
+    /// Ends the stroke of a brush. The height has had its steps, and the paint
+    /// still gets the end of the path.
+    fn sculpt(&self) -> Result<()> {
+        if self.choice.id == 18 {
+            self.step()?;
+        }
+        ensure!(tool_edit::ground::finish(), "the terrain did not change");
+        Ok(())
+    }
+
+    /// Shows the ground with one more step of the brush.
+    fn step(&self) -> Result<()> {
+        let (lot, mut stroke) = self.stroke()?;
+        if self.choice.id != 18 {
+            // The pointer has left the ground.
+            self.hit.context("no surface under the pointer")?;
+            stroke.softness = Some(cursor::softness(self.choice.id, self.brush));
+            return tool_edit::ground::sculpt(lot, stroke);
+        }
+        let painted = same(&self.choice, |tool| {
+            std::mem::take(&mut tool.capture.painted)
+        });
+        let mut painted = painted.unwrap_or_default();
+        let result = tool_edit::ground::paint(lot, stroke, &mut painted);
+        same(&self.choice, |tool| tool.capture.painted = painted);
+        result
+    }
+
+    fn stroke(&self) -> Result<(u64, tool_edit::Stroke<'_>)> {
         let hit = self
             .hit
             .or(self.start)
             .context("no surface under the pointer")?;
         let lot = tool_edit::lot().context("no lot is edited")?;
-        let start = self.start.unwrap_or(hit);
-        let changed = tool_edit::terrain(
-            lot,
-            tool_edit::Stroke {
-                tool: self.choice.id,
-                key: self.choice.keys[0],
-                mode: self.mode,
-                modifiers: self.modifiers,
-                start: start.point,
-                end: hit.point,
-                trail: &self.path,
-                width: self.brush.width,
-                softness: self.brush.softness,
-                elapsed_ms: self.elapsed_ms,
-            },
-        );
-        ensure!(changed, "the terrain did not change");
-        Ok(())
+        let stroke = tool_edit::Stroke {
+            tool: self.choice.id,
+            key: self.choice.keys[0],
+            mode: self.mode,
+            modifiers: self.modifiers,
+            start: self.start.unwrap_or(hit).point,
+            end: hit.point,
+            trail: &self.path,
+            width: self.brush.width,
+            softness: self.brush.softness,
+        };
+        Ok((lot, stroke))
     }
 }
 

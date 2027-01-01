@@ -147,7 +147,6 @@ impl Use {
                     trail: &[],
                     width: None,
                     softness: None,
-                    elapsed_ms: 1.,
                 };
                 tool_edit::terrain(place.lot, stroke)
             }

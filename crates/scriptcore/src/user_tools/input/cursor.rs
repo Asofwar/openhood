@@ -25,7 +25,7 @@ pub(super) struct Cursor {
 }
 
 /// The visual of a brush. A stroke that the lot refuses has a name of its own
-/// (`…Error`), but the refusal is only known here when the stroke ends.
+/// (`…Error`), which is not shown here.
 fn name(tool: u32, square: bool, operation: u32, active: bool) -> Option<&'static str> {
     let pair = match (tool, operation, active) {
         (15, 2, false) => ["terrainLowerCirInactive", "terrainLowerSqInactive"],
@@ -42,6 +42,12 @@ fn name(tool: u32, square: bool, operation: u32, active: bool) -> Option<&'stati
         _ => return None,
     };
     Some(pair[usize::from(square)])
+}
+
+/// The softness of a brush, also before the panel sends one.
+pub(super) fn softness(tool: u32, brush: Brush) -> f32 {
+    let initial = brush_index(tool).map_or(0., |index| SOFTNESS[index]);
+    brush.softness.unwrap_or(initial)
 }
 
 /// The widths of the two contours, each with its number.

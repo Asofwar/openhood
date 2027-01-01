@@ -19,7 +19,9 @@ pub unsafe extern "system" fn oh_saved_visit_lot_edits_v1(
     // the renderer. A concurrent mutation will publish its own revision.
     let package = match save_resource_scope::active_package() {
         Ok(None) => return 1,
-        Ok(Some(package)) => super::preview::package(lot, &package).unwrap_or(package),
+        Ok(Some(package)) => super::preview::package(lot, &package)
+            .or_else(|| super::ground::package(lot, &package))
+            .unwrap_or(package),
         Err(_) => return 0,
     };
     for entry in package

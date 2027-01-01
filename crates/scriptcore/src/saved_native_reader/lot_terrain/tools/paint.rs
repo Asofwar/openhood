@@ -27,7 +27,18 @@ fn raw(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>> {
 
 impl Change {
     pub(super) fn apply(&self, package: &Arc<Package>, redo: bool) -> Result<()> {
-        let mut keys = BTreeSet::new();
+        let next = package.with_overlay(self.edits(package, redo)?)?;
+        let keys: BTreeSet<_> = self.0.iter().map(|item| item.key).collect();
+        save_resource_scope::install_lot(package, next, &keys, || Some(()))
+            .context("terrain package changed")
+    }
+
+    /// The streams of the lot with the paint made or taken back.
+    pub(super) fn edits(
+        &self,
+        package: &Package,
+        redo: bool,
+    ) -> Result<Vec<(Tgi, Option<Vec<u8>>)>> {
         let mut edits = Vec::with_capacity(self.0.len());
         for item in &self.0 {
             let expected = if redo {
@@ -39,7 +50,6 @@ impl Change {
                 raw(package, item.key)?.as_deref() == expected,
                 "stale terrain layer"
             );
-            keys.insert(item.key);
             edits.push((
                 item.key,
                 if redo {
@@ -49,9 +59,7 @@ impl Change {
                 },
             ));
         }
-        let next = package.with_overlay(edits)?;
-        save_resource_scope::install_lot(package, next, &keys, || Some(()))
-            .context("terrain package changed")
+        Ok(edits)
     }
 }
 
@@ -155,7 +163,7 @@ pub(super) fn prepare(
     lot: &Ground,
     texture: Tgi,
     operation: u32,
-    coverage: Coverage,
+    coverage: &Coverage,
 ) -> Result<Option<Change>> {
     if coverage.is_empty() || !matches!(operation, 5 | 6) {
         return Ok(None);
@@ -212,7 +220,7 @@ pub(super) fn prepare(
         ensure!(before.is_some() == (slot < count), "invalid lot mask slot");
         let mut mask = Mask::read(size, before.as_deref())?;
         let (occupied, modified) = mask.paint(
-            &coverage,
+            coverage,
             !erase && selected == Some(slot),
             layer.coverage_count,
         );
