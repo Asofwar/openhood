@@ -207,7 +207,7 @@ fn flat_tiles(
 }
 
 impl RoofResources {
-    /// Imports the supported roof shapes and identifies a gable with a verified atlas.
+    /// Imports the supported roof shapes and identifies the gables with a verified atlas.
     pub(crate) fn apply(&self, world: &mut LotSpec, vfs: &Vfs) -> (Vec<String>, RoofDetails) {
         let mut issues = Vec::new();
         let mut details = RoofDetails::default();
@@ -280,12 +280,13 @@ impl RoofResources {
                     });
                     details.noise.extend(noise.map(|noise| (material, noise)));
                     roof.material = material;
-                    // The atlas layout is known for an unobstructed TallGable.
-                    if self.roof.pieces.len() == 1 {
-                        match check_gable_atlas(vfs, texture) {
-                            Ok(()) => details.atlas_gable = Some(roof.id),
-                            Err(error) => issues.push(format!("Roof {} atlas: {error:#}", roof.id)),
+                    // Every TallGable has a layout of its own, however many roofs the lot has.
+                    // The joint tiles of the original where two roofs meet are not repeated.
+                    match check_gable_atlas(vfs, texture) {
+                        Ok(()) => {
+                            details.atlas_gables.insert(roof.id);
                         }
+                        Err(error) => issues.push(format!("Roof {} atlas: {error:#}", roof.id)),
                     }
                     if let Some(shape) = world
                         .levels
@@ -1243,6 +1244,30 @@ mod tests {
         ];
         assert_eq!(shapes, BTreeMap::from(expected));
         assert!(same > covered);
+        Ok(())
+    }
+
+    /// All three roofs of this house are low gables.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR"]
+    fn every_low_gable_of_a_house_is_laid_out_with_the_atlas() -> Result<()> {
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let world = Path::new(&game).join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+        let install = oh_vfs::GameInstall::discover_with_user_content(Path::new(&game), None)?;
+        let vfs = Vfs::new(install.sources().to_vec())?;
+        let key = Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: 0x6C11_001B_58EF_05C0,
+        };
+        let mut lot = super::super::read_lot(&world, key)?;
+        let roof = lot.catalog.roof.take().context("the lot has no roofs")?;
+        let (issues, details) = roof.apply(&mut lot.spec, &vfs);
+        assert!(issues.is_empty(), "{issues:?}");
+        let pieces: std::collections::BTreeSet<_> =
+            roof.roof.pieces.iter().map(|piece| piece.id).collect();
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(details.atlas_gables, pieces);
         Ok(())
     }
 

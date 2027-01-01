@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use super::{advance_sound_clock, error_detail, trace_silent_sound, Reader, READERS};
+use super::{advance_sound_clock, sound_starts, trace_silent_sound, Reader, READERS};
 use crate::sound_arrays::{self, Change};
 
 /// One script sound array.
@@ -158,25 +158,11 @@ fn start_child(reader: &mut Reader, (object, name): &(u64, String), gain: f32) -
     if name.is_empty() || !name.is_ascii() {
         return None;
     }
-    let source = match reader.sound_sources.get(name) {
-        Some(source) => source.clone(),
-        None => {
-            let resolved = crate::resources::player_vfs().and_then(|vfs| {
-                crate::object_audio::resolve(vfs, name, crate::object_audio::mixer_quality())
-            });
-            match resolved {
-                Ok(source) => {
-                    reader.sound_sources.insert(name.clone(), source.clone());
-                    source
-                }
-                // Not cached: a script that starts the event gets the error.
-                Err(error) => {
-                    trace_silent_sound(ENTRY, "resolve_error", name, &error_detail(&error));
-                    return None;
-                }
-            }
-        }
-    };
+    // The voices of an array start together, so its samples are read here.
+    let (source, detail) = sound_starts::read_source(reader, name);
+    if !detail.is_empty() {
+        trace_silent_sound(ENTRY, sound_starts::UNREADABLE, name, &detail);
+    }
     let crate::object_audio::Source::Resident(voice) = source else {
         return None;
     };

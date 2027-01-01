@@ -80,6 +80,7 @@ fn a_fluid_sprite_shows_the_scene_beside_it_and_hides_below_its_cutoff() -> Resu
         let sprites: Vec<_> = fluid
             .into_iter()
             .map(|fluid| ParticleSprite {
+                reflected: true,
                 key: (0, 0, 1),
                 batch_id: -1,
                 position: [-0.6, 0., 1.],
