@@ -94,6 +94,17 @@ pub(crate) fn build_categories(object_flags: u32) -> u32 {
     .fold(0, |categories, (_, target)| categories | 1 << target)
 }
 
+/// Whether the game keeps an object in the scene while its lot has only the
+/// distance model. It asks no other question, such as size or distance.
+#[cfg(native_stubs)]
+pub(crate) fn stays_with_distance_model(object: &objd::Object) -> bool {
+    /// Bit 7 is a rabbit hole. What the other two stand for is unknown.
+    const KEPT: u32 = 1 << 7 | 1 << 18 | 1 << 31;
+    /// The build categories flower, shrub and tree.
+    const PLANTS: u32 = 0xE00;
+    object.object_flags & KEPT != 0 || object.build_categories & PLANTS != 0
+}
+
 impl Product {
     fn new(key: Tgi, mut object: objd::Object) -> Self {
         if key.type_id == types::OBJD {
@@ -587,6 +598,29 @@ mod tests {
         object.build_categories = 0x40;
         normalize_categories(&mut object);
         assert_eq!(object.build_categories, 0x40);
+    }
+
+    #[test]
+    #[cfg(native_stubs)]
+    fn plants_and_rabbit_holes_stay_with_the_distance_model() {
+        const NONE: u32 = 1 << 31;
+        let stays = |object_flags, build_categories| {
+            stays_with_distance_model(&objd::Object {
+                object_flags,
+                build_categories,
+                ..Default::default()
+            })
+        };
+        for flag in [7, 18, 31] {
+            assert!(stays(1 << flag, NONE), "flag {flag}");
+        }
+        for category in [0x200, 0x400, 0x800] {
+            assert!(stays(0, category), "category {category:#x}");
+        }
+        // A rug, a rock, and a record of no build category.
+        for category in [0x1000, 0x2000, NONE, 0] {
+            assert!(!stays(0x42, category), "category {category:#x}");
+        }
     }
 
     #[test]

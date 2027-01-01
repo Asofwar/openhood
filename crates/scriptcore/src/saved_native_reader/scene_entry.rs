@@ -1,7 +1,7 @@
 //! Default-scene registration shared by explicit entry and manager addition.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Weak},
 };
 
@@ -243,14 +243,14 @@ pub(super) fn draw_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i
 
 /// The floor and the room in which a view of the lot draws an object. A view
 /// shows one lot and the world around it, so what stands outside every lot
-/// belongs to all of them, on the ground, and so do the buildings of others and
-/// the Sims outdoors there. The height is in the pose, not in the floor.
+/// belongs to all of them, on the ground, and so do the buildings and plants of
+/// others and the Sims outdoors there. The height is in the pose, not in the floor.
 pub(super) fn object_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i32)> {
     draw_floor(reader, guid, lot).or_else(|| {
         let around = !reader.cas_scene.camera()
             && !reader.unmanaged.contains_key(&guid)
             && (is_outside(reader, guid)
-                || building_elsewhere(reader, guid, lot)
+                || kept_elsewhere(reader, guid, lot)
                 || sim_elsewhere(reader, guid, lot));
         around.then_some((0, -1))
     })
@@ -261,15 +261,35 @@ pub(super) fn object_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32,
 /// the installed worlds they have this bit of the saved Model flags, and so do
 /// some smaller things. How the catalog sets the bit is
 /// unknown, so an object created in play does not count.
-pub(super) fn is_building(object: &crate::saved_world_objects::SavedWorldObject) -> bool {
+fn is_building(object: &crate::saved_world_objects::SavedWorldObject) -> bool {
     const BUILDING: u32 = 1 << 17;
     (object.transfer.as_ref())
         .is_some_and(|model| model.model_flags != u32::MAX && model.model_flags & BUILDING != 0)
 }
 
-/// Whether the object is the building of a lot other than the one in view.
-fn building_elsewhere(reader: &Reader, guid: u64, lot: u64) -> bool {
-    reader.buildings.contains(&guid) && placed_elsewhere(reader, guid, lot)
+/// The saved objects that stay in the scene while their lot has only its
+/// distance model. Without a catalog record the game does not keep an object.
+/// `record` is asked once for each key.
+pub(super) fn kept_afar(
+    objects: &[crate::saved_world_objects::SavedWorldObject],
+    record: impl Fn(Tgi) -> Option<Arc<oh_formats::objd::Object>>,
+) -> BTreeSet<u64> {
+    let mut known = HashMap::new();
+    let mut stays = |key: Tgi| {
+        *known.entry(key).or_insert_with(|| {
+            record(key).is_some_and(|o| crate::catalog_products::stays_with_distance_model(&o))
+        })
+    };
+    (objects.iter())
+        .filter(|object| is_building(object) || object.catalog.is_some_and(&mut stays))
+        .map(|object| object.guid)
+        .collect()
+}
+
+/// Whether the object is a building or plant of a lot other than the one in
+/// view.
+fn kept_elsewhere(reader: &Reader, guid: u64, lot: u64) -> bool {
+    reader.kept_afar.contains(&guid) && placed_elsewhere(reader, guid, lot)
 }
 
 /// How far from the camera a view has the Sims of other lots, in meters. The
@@ -850,15 +870,16 @@ pub(crate) fn object_overlays(
 
 /// Every plant after the first of a tree is a scene node of its own and needs
 /// a handle that no object has. The files of the lot do not have the plants
-/// that joined a saved tree in play.
+/// that joined a saved tree in play, and no view has the files of other lots.
 fn number_plants(reader: &mut Reader) -> Option<()> {
     let extra = |reader: &Reader, guid: u64| -> u32 {
         let plants = (reader.components.get(&guid)).and_then(|c| c.transfer.as_ref());
         let count = plants.map_or(0, |extras| extras.plants.len());
         u32::try_from(count.saturating_sub(1)).unwrap_or(u32::MAX)
     };
-    let grown: Vec<_> = (reader.dynamic.keys().copied())
+    let grown: BTreeMap<_, _> = (reader.dynamic.keys().copied())
         .chain(reader.world.displaced())
+        .chain(reader.kept_afar.iter().copied())
         .filter_map(|guid| {
             let count = extra(reader, guid);
             if count == 0 {
@@ -936,10 +957,10 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV4>> {
                 || preview.is_some_and(|(_, id, ..)| id == guid)
                 || reader.cas_scene.camera()
         })
-        // The view of its own lot has the row of the building. The filter
+        // The view of its own lot has the row of the object. The filter
         // above has left out all of these, also one that was moved.
-        .chain(reader.buildings.iter().copied().filter(|&guid| {
-            building_elsewhere(reader, guid, lot) && !preview.is_some_and(|(_, id, ..)| id == guid)
+        .chain(reader.kept_afar.iter().copied().filter(|&guid| {
+            kept_elsewhere(reader, guid, lot) && !preview.is_some_and(|(_, id, ..)| id == guid)
         }))
         .filter_map(|guid| {
             let handle = reader.world.handle_for_guid(guid)?;
