@@ -1,6 +1,7 @@
 //! Swarm sprites that show the scene behind them, bent by a normal map. They
 //! keep their place among the other sprites and share the snapshot of the frame.
 use super::{ParticlePass, TextureKey, Vertex};
+use crate::preview::gpu::samples::SampledDevice;
 use crate::preview::gpu::scene::{COLOR, DEPTH};
 use crate::preview::gpu::{CameraView, GpuCube, PreviewRenderer};
 use crate::preview::{PixelLayout, PreparedCube, PreparedTexture};
@@ -180,7 +181,7 @@ pub(in crate::preview::gpu::scene) struct View<'a> {
 
 impl FluidPass {
     pub fn new(
-        (device, queue): (&Device, &Queue),
+        (device, queue): (&SampledDevice<'_>, &Queue),
         preview: &PreviewRenderer,
         snapshot: &BindGroupLayout,
     ) -> Result<Self> {

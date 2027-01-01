@@ -16,7 +16,8 @@ use anyhow::{ensure, Context, Result};
 use eframe::egui_wgpu::WgpuSetupExisting;
 use oh_render::character_material::Compositor;
 use oh_render::preview::{
-    wgpu, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight, SceneRenderer,
+    supported_samples, wgpu, CascadeSettings, PreviewRenderer, RenderTarget, SceneLight,
+    SceneRenderer,
 };
 use oh_scriptcore::{
     floor_marks::{VisitFloorMarksV1, VISIT_FLOOR_MARKS_V1},
@@ -139,6 +140,7 @@ struct LiveSceneSources {
     scene_settings: oh_scriptcore::ui_frame::GetSceneSettingsV1,
     mirror_reflections: oh_scriptcore::ui_frame::MirrorReflectionsV1,
     scene_shadows: oh_scriptcore::ui_frame::SceneShadowsV1,
+    scene_samples: oh_scriptcore::ui_frame::SceneSamplesV1,
     sims: sims::Source,
     pool_surface: oh_scriptcore::sim_frame::GetPoolSurfaceV1,
     heads: sims::private::Source,
@@ -307,6 +309,13 @@ impl LiveSceneSources {
                 )
             }
             .context("find the shadows option")?,
+            // SAFETY: this versioned export takes nothing and returns a number.
+            scene_samples: *unsafe {
+                library.get::<oh_scriptcore::ui_frame::SceneSamplesV1>(
+                    oh_scriptcore::ui_frame::SCENE_SAMPLES_SYMBOL_V1,
+                )
+            }
+            .context("find the edge smoothing option")?,
             sims: sims::load(library)?,
             // SAFETY: the versioned symbol takes the node GUID and returns one float.
             pool_surface: *unsafe {
@@ -1602,6 +1611,18 @@ fn frame_light(shadows: Option<bool>) -> SceneLight {
     }
 }
 
+/// The step of edge smoothing after a frame that asks for `live`, and whether
+/// the frame is drawn with it. Only a timed frame is shown to the player; one
+/// without the running game does not know the option and keeps `chosen`.
+fn frame_smoothing<S>(
+    live: Option<(S, Option<f32>)>,
+    chosen: u32,
+    option: impl FnOnce(S) -> u32,
+) -> (u32, bool) {
+    let shown = matches!(live, Some((_, Some(_))));
+    (live.map_or(chosen, |(sources, _)| option(sources)), shown)
+}
+
 /// The live state that a lot is opened from. Finishes and object recipes
 /// share the asset server of their lot, so a change rebinds them together,
 /// leaving other lots and their caches untouched.
@@ -1668,6 +1689,8 @@ struct SavedSceneRenderer {
     last_answer: Option<(u64, u32, Status, Status)>,
     /// What the last live window frame drew, for camera-only redraws.
     last_view: Option<LastView>,
+    /// The step of edge smoothing that the player chose and the one in effect.
+    smoothing: [u32; 2],
     /// A redraw failure was reported; cleared by the next live frame.
     redraw_failed: bool,
 }
@@ -1717,6 +1740,7 @@ impl Rebuild for SavedSceneRenderer {
         self.active_lot_high_lod = old.active_lot_high_lod;
         self.frames = old.frames;
         self.last_view = old.last_view;
+        self.choose_smoothing(old.smoothing[0]);
         sims::tcc::forget();
         recording::forget();
         eprintln!(
@@ -1742,6 +1766,21 @@ fn held_for_portraits(
 }
 
 impl SavedSceneRenderer {
+    /// Takes the step of edge smoothing for the frames from now on.
+    fn choose_smoothing(&mut self, wanted: u32) {
+        if self.smoothing[0] == wanted {
+            return;
+        }
+        let taken = supported_samples(&self.adapter, wanted);
+        if taken < wanted {
+            eprintln!("EDGE_SMOOTHING wanted={wanted} taken={taken}: the adapter has no such step");
+        }
+        if taken == 1 {
+            self.renderer.free_samples();
+        }
+        self.smoothing = [wanted, taken];
+    }
+
     fn open() -> Result<Self> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         // `WGPU_BACKEND=dx12` tries another driver path without a new build.
@@ -1750,7 +1789,10 @@ impl SavedSceneRenderer {
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
             .context("find an offscreen wgpu adapter")?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
+            // Without the second one only four samples per pixel are allowed.
+            required_features: adapter.features()
+                & (wgpu::Features::TEXTURE_COMPRESSION_BC
+                    | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
             ..Default::default()
         }))
         .context("open the renderer's GPU device")?;
@@ -1793,6 +1835,7 @@ impl SavedSceneRenderer {
             photo_subjects: Vec::new(),
             frames: 0,
             last_view: None,
+            smoothing: [0, 1],
             redraw_failed: false,
         })
     }
@@ -2063,6 +2106,10 @@ impl SavedSceneRenderer {
                 lot.release_rain();
             }
         }
+        // The player can change the option during the game.
+        let (smoothing, smoothed) =
+            frame_smoothing(live, self.smoothing[0], |sources| (sources.scene_samples)());
+        self.choose_smoothing(smoothing);
         let (opened, lot, sims) = self
             .lots
             .get_mut(&lot_id)
@@ -2305,6 +2352,9 @@ impl SavedSceneRenderer {
             .map(Submission::begin);
         self.renderer
             .debug_draw_mode(settings.no_render != 0, settings.no_fill != 0);
+        // A frame that nobody sees must not take the textures of the window.
+        self.renderer
+            .set_samples(if smoothed { self.smoothing[1] } else { 1 });
         let options = LotFrameOptions {
             view,
             roofs: if live.is_some_and(|(sources, _)| (sources.draw_roof)(lot_id) == 0) {
@@ -2350,6 +2400,8 @@ impl SavedSceneRenderer {
                 ),
             )
         };
+        // Thumbnails and photos share this renderer.
+        self.renderer.set_samples(1);
         self.renderer.debug_draw_mode(false, false);
         if frame.is_ok() && settings.style != 0 && settings.no_render == 0 && settings.no_fill == 0
         {
@@ -2469,6 +2521,7 @@ impl SavedSceneRenderer {
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         self.renderer
             .debug_draw_mode(settings.no_render != 0, settings.no_fill != 0);
+        self.renderer.set_samples(self.smoothing[1]);
         let gpu = (&self.device, &self.queue);
         let frame = if cas {
             lot.draw_cas(
@@ -2495,6 +2548,8 @@ impl SavedSceneRenderer {
                 ),
             )
         };
+        // Thumbnails and photos share this renderer.
+        self.renderer.set_samples(1);
         self.renderer.debug_draw_mode(false, false);
         if frame.is_ok() && settings.style != 0 && settings.no_render == 0 && settings.no_fill == 0
         {
@@ -2879,6 +2934,16 @@ end
             assert_eq!(live.toward_light, default.toward_light);
             assert_eq!(live.timestamps, default.timestamps);
         }
+    }
+
+    #[test]
+    fn a_frame_that_nobody_sees_leaves_the_edge_smoothing_of_the_window() {
+        let (shown, scan) = (Some(((), Some(1.))), Some(((), None)));
+        assert_eq!(frame_smoothing(shown, 0, |()| 8), (8, true));
+        // A redraw of the window after this one still takes eight samples.
+        assert_eq!(frame_smoothing(None, 8, |()| 0), (8, false));
+        assert_eq!(frame_smoothing(scan, 8, |()| 8), (8, false));
+        assert_eq!(frame_smoothing(shown, 8, |()| 0), (0, true));
     }
 
     #[test]

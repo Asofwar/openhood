@@ -210,7 +210,7 @@ impl Pipeline {
             ),
         });
         let render = pipeline(
-            device,
+            &SampledDevice::single(device),
             &layout,
             &shader,
             PrimitiveTopology::TriangleList,

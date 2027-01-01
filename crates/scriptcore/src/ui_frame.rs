@@ -51,6 +51,11 @@ pub const MIRROR_REFLECTIONS_SYMBOL_V1: &[u8] = b"oh_mirror_reflections_v1\0";
 pub type SceneShadowsV1 = extern "system" fn() -> i8;
 pub const SCENE_SHADOWS_SYMBOL_V1: &[u8] = b"oh_scene_shadows_v1\0";
 
+/// Samples per pixel that smooth the edges of the scene, 0 for none: `FSAALevel`
+/// of the graphics options applied last.
+pub type SceneSamplesV1 = extern "system" fn() -> u32;
+pub const SCENE_SAMPLES_SYMBOL_V1: &[u8] = b"oh_scene_samples_v1\0";
+
 pub const TAKE_UI_CONTROL_SYMBOL_V1: &[u8] = b"oh_take_ui_control_v1\0";
 
 /// Whether a request to quit waits. It takes nothing, so a window that draws

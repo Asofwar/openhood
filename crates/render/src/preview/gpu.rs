@@ -21,6 +21,7 @@ mod picking;
 mod portrait;
 mod precipitation;
 mod rain_rings;
+mod samples;
 mod scene;
 mod sea;
 mod skinning;
@@ -30,6 +31,8 @@ pub use heads::{HeadDraw, HeadLights, HeadPipeline};
 pub use picking::{PickSample, PickedGeometry, ScenePicker};
 pub use portrait::{PortraitProgram, PortraitSurface};
 pub use precipitation::PrecipitationDraw;
+pub use samples::supported_samples;
+use samples::SampledDevice;
 pub use scene::{
     mirror_view, BurntFloor, BurntMaterial, BurntVertex, CaptureLight, GhostFrame, GhostMaterial,
     GhostSurface, GlassSight, IndicatorDraw, MirrorGlass, ObjectLamp, OccultSurface, ParticleBlend,
@@ -981,7 +984,7 @@ pub struct PreviewRenderer {
     jet_instances: std::sync::Mutex<Option<Buffer>>,
     filled: RenderPipeline,
     filled_billboards: RenderPipeline,
-    drop_shadow: RenderPipeline,
+    surfaces: SurfacePipelines,
     wire: RenderPipeline,
     debug_lines: std::sync::OnceLock<RenderPipeline>,
     mirrors: MirrorPipeline,
@@ -1009,11 +1012,17 @@ pub struct PreviewRenderer {
     queue: Queue,
 }
 
-struct MirrorPipeline {
+/// What the scene pass draws with programs of the preview.
+struct SurfacePipelines {
     sharp: RenderPipeline,
     exterior: RenderPipeline,
     sharp_rgb: RenderPipeline,
     exterior_rgb: RenderPipeline,
+    drop_shadow: RenderPipeline,
+}
+
+struct MirrorPipeline {
+    camera_layout: BindGroupLayout,
     cube_layout: BindGroupLayout,
     sampler: Sampler,
     camera_buffer: Buffer,
@@ -1142,17 +1151,15 @@ impl PreviewRenderer {
             &no_bloom,
         );
         let white_view = plain_view(device, queue, [255; 3]);
-        let shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Preview shader"),
-            source: ShaderSource::Wgsl(include_str!("preview.wgsl").into()),
-        });
+        let shader = preview_shader(device);
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Preview pipeline layout"),
             bind_group_layouts: &[Some(&view_layout), Some(&material_layout)],
             immediate_size: 0,
         });
+        let single = &SampledDevice::single(device);
         let filled = pipeline(
-            device,
+            single,
             &layout,
             &shader,
             PrimitiveTopology::TriangleList,
@@ -1161,7 +1168,7 @@ impl PreviewRenderer {
             ColorWrites::ALL,
         );
         let filled_billboards = pipeline(
-            device,
+            single,
             &layout,
             &shader,
             PrimitiveTopology::TriangleList,
@@ -1170,7 +1177,7 @@ impl PreviewRenderer {
             ColorWrites::ALL,
         );
         let wire = pipeline(
-            device,
+            single,
             &layout,
             &shader,
             PrimitiveTopology::LineList,
@@ -1183,19 +1190,15 @@ impl PreviewRenderer {
             contents: bytemuck::bytes_of(&Instance::IDENTITY.transform),
             usage: BufferUsages::VERTEX,
         });
-        let mirrors = MirrorPipeline::new(device, &view_layout, &shader);
-        let drop_shadow = drop_shadow::pipeline(
-            device,
-            &view_layout,
-            &material_layout,
-            &mirrors.sharp.get_bind_group_layout(2),
-        );
+        let mirrors = MirrorPipeline::new(device);
+        let surfaces =
+            SurfacePipelines::new(single, &mirrors, (&view_layout, &material_layout), &shader);
         Self {
             jet_layout: particle_jet::layout(device),
             jet_instances: std::sync::Mutex::new(None),
             filled,
             filled_billboards,
-            drop_shadow,
+            surfaces,
             wire,
             debug_lines: Default::default(),
             mirrors,
@@ -2531,13 +2534,13 @@ impl PreviewRenderer {
                     );
                     self.draw_mirrors(
                         &mut pass,
-                        mesh,
-                        parts,
-                        InstanceDraw::Batched(0..1),
+                        &self.surfaces,
+                        (mesh, parts, InstanceDraw::Batched(0..1)),
                         None,
                         false,
                     );
-                    self.draw_drop_shadows(&mut pass, mesh, parts, InstanceDraw::Batched(0..1));
+                    let draw = (mesh, parts, InstanceDraw::Batched(0..1));
+                    self.draw_drop_shadows(&mut pass, &self.surfaces, draw);
                 }
                 Draw::Instances(buffer, batches) => {
                     pass.set_vertex_buffer(1, buffer.buffer.slice(..));
@@ -2556,25 +2559,31 @@ impl PreviewRenderer {
                     for batch in batches {
                         self.draw_mirrors(
                             &mut pass,
-                            batch.mesh,
-                            None,
-                            InstanceDraw::Batched(batch.instances.clone()),
+                            &self.surfaces,
+                            (
+                                batch.mesh,
+                                None,
+                                InstanceDraw::Batched(batch.instances.clone()),
+                            ),
                             None,
                             false,
                         );
                     }
                     for batch in batches {
-                        self.draw_drop_shadows(
-                            &mut pass,
-                            batch.mesh,
-                            None,
-                            InstanceDraw::Batched(batch.instances.clone()),
-                        );
+                        let instances = InstanceDraw::Batched(batch.instances.clone());
+                        let draw = (batch.mesh, None, instances);
+                        self.draw_drop_shadows(&mut pass, &self.surfaces, draw);
                     }
                 }
             }
         }
         queue.submit([encoder.finish()]);
+    }
+
+    /// Its programs for a scene pass with several samples.
+    fn surface_pipelines(&self, device: &SampledDevice<'_>) -> SurfacePipelines {
+        let layouts = (&self.view_layout, &self.material_layout);
+        SurfacePipelines::new(device, &self.mirrors, layouts, &preview_shader(device))
     }
 
     fn write_camera(&self, queue: &Queue, view: &CameraView, probe_yaw: f32) {
@@ -2590,9 +2599,8 @@ impl PreviewRenderer {
     fn draw_mirrors(
         &self,
         pass: &mut RenderPass<'_>,
-        mesh: &GpuMesh,
-        parts: Option<&[usize]>,
-        instances: InstanceDraw,
+        pipelines: &SurfacePipelines,
+        (mesh, parts, instances): (&GpuMesh, Option<&[usize]>, InstanceDraw),
         probe: Option<&GpuCube>,
         preserve_alpha: bool,
     ) {
@@ -2606,10 +2614,10 @@ impl PreviewRenderer {
             return;
         };
         pass.set_pipeline(match (mirrors.mode, preserve_alpha) {
-            (MirrorMode::Sharp, false) => &self.mirrors.sharp,
-            (MirrorMode::Exterior, false) => &self.mirrors.exterior,
-            (MirrorMode::Sharp, true) => &self.mirrors.sharp_rgb,
-            (MirrorMode::Exterior, true) => &self.mirrors.exterior_rgb,
+            (MirrorMode::Sharp, false) => &pipelines.sharp,
+            (MirrorMode::Exterior, false) => &pipelines.exterior,
+            (MirrorMode::Sharp, true) => &pipelines.sharp_rgb,
+            (MirrorMode::Exterior, true) => &pipelines.exterior_rgb,
         });
         pass.set_bind_group(0, &self.view, &[]);
         pass.set_bind_group(1, &cube.0, &[]);
@@ -2713,8 +2721,51 @@ impl PreviewRenderer {
     }
 }
 
+impl SurfacePipelines {
+    fn new(
+        device: &SampledDevice<'_>,
+        mirrors: &MirrorPipeline,
+        (view_layout, material_layout): (&BindGroupLayout, &BindGroupLayout),
+        shader: &ShaderModule,
+    ) -> Self {
+        let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Preview mirror pipeline layout"),
+            bind_group_layouts: &[
+                Some(view_layout),
+                Some(&mirrors.cube_layout),
+                Some(&mirrors.camera_layout),
+            ],
+            immediate_size: 0,
+        });
+        let mirror_pipeline = |fragment, write_mask| {
+            pipeline(
+                device,
+                &layout,
+                shader,
+                PrimitiveTopology::TriangleList,
+                fragment,
+                false,
+                write_mask,
+            )
+        };
+        let rgb = ColorWrites::RED | ColorWrites::GREEN | ColorWrites::BLUE;
+        Self {
+            sharp: mirror_pipeline("mirror_surface", ColorWrites::ALL),
+            exterior: mirror_pipeline("mirror_surface_exterior", ColorWrites::ALL),
+            sharp_rgb: mirror_pipeline("mirror_surface", rgb),
+            exterior_rgb: mirror_pipeline("mirror_surface_exterior", rgb),
+            drop_shadow: drop_shadow::pipeline(
+                device,
+                view_layout,
+                material_layout,
+                &mirrors.camera_layout,
+            ),
+        }
+    }
+}
+
 impl MirrorPipeline {
-    fn new(device: &Device, view_layout: &BindGroupLayout, shader: &ShaderModule) -> Self {
+    fn new(device: &Device) -> Self {
         let cube_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("Preview mirror cube layout"),
             entries: &[
@@ -2772,28 +2823,8 @@ impl MirrorPipeline {
                 resource: camera_buffer.as_entire_binding(),
             }],
         });
-        let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("Preview mirror pipeline layout"),
-            bind_group_layouts: &[Some(view_layout), Some(&cube_layout), Some(&camera_layout)],
-            immediate_size: 0,
-        });
-        let mirror_pipeline = |fragment, write_mask| {
-            pipeline(
-                device,
-                &layout,
-                shader,
-                PrimitiveTopology::TriangleList,
-                fragment,
-                false,
-                write_mask,
-            )
-        };
-        let rgb = ColorWrites::RED | ColorWrites::GREEN | ColorWrites::BLUE;
         Self {
-            sharp: mirror_pipeline("mirror_surface", ColorWrites::ALL),
-            exterior: mirror_pipeline("mirror_surface_exterior", ColorWrites::ALL),
-            sharp_rgb: mirror_pipeline("mirror_surface", rgb),
-            exterior_rgb: mirror_pipeline("mirror_surface_exterior", rgb),
+            camera_layout,
             cube_layout,
             sampler,
             camera_buffer,
@@ -2926,8 +2957,15 @@ fn upload_cube_texture_in_format(
     Ok(texture)
 }
 
+fn preview_shader(device: &Device) -> ShaderModule {
+    device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("Preview shader"),
+        source: ShaderSource::Wgsl(include_str!("preview.wgsl").into()),
+    })
+}
+
 fn pipeline(
-    device: &Device,
+    device: &SampledDevice<'_>,
     layout: &PipelineLayout,
     shader: &ShaderModule,
     topology: PrimitiveTopology,
