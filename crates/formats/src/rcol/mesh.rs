@@ -41,6 +41,8 @@ pub enum Blend {
     Alpha,
     /// An unlit colour, multiplied by the diffuse map if there is one, by its alpha.
     Glass { diffuse: [f32; 4] },
+    /// Adds the reflection of the sky and the sun, strongest at a low angle.
+    Pane,
     /// Adds its colour, strongest where the surface faces the camera.
     Glow {
         diffuse: [f32; 4],
@@ -58,8 +60,7 @@ impl Blend {
         Some(match shader {
             super::PHONG_ALPHA_SHADER => Self::Alpha,
             super::GLASS_FOR_OBJECTS_SHADER => Self::Glass { diffuse },
-            // Its reflection is not drawn, so the pane is clear.
-            super::GLASS_FOR_RABBIT_HOLES_SHADER => Self::Glass { diffuse: [0.; 4] },
+            super::GLASS_FOR_RABBIT_HOLES_SHADER => Self::Pane,
             super::ADDITIVE_SHADER => Self::Glow {
                 diffuse,
                 contour: 1.,
@@ -72,7 +73,7 @@ impl Blend {
     /// Whether the part leaves the scene as it is, like a lamp glow that is off.
     pub fn is_empty(&self) -> bool {
         match self {
-            Self::Alpha => false,
+            Self::Alpha | Self::Pane => false,
             Self::Glass { diffuse } => diffuse[3] <= 0.,
             Self::Glow { diffuse, .. } => diffuse[..3].iter().all(|&channel| channel <= 0.),
         }

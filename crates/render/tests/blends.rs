@@ -496,14 +496,10 @@ fn a_material_has_its_own_factor_and_holes() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires a GPU adapter without a window"]
-fn black_paint_reflects_the_sun_and_the_surroundings() -> Result<()> {
-    let stage = stage()?;
+/// A probe of an empty scene, and the gray that such a scene is cleared to.
+fn gray_surroundings(stage: &Stage) -> Result<(SceneProbe, f32)> {
     let gpu = (&stage.device, &stage.queue);
-    let (device, queue) = gpu;
-    let preview = &stage.preview;
-    // The surroundings are the colour that an empty scene is cleared to.
+    let (device, preview) = (gpu.0, &stage.preview);
     let around = 32. / 255.;
     let mut probe = SceneProbe::new(device, preview, 16)?;
     let black = PreparedCube {
@@ -523,7 +519,80 @@ fn black_paint_reflects_the_sun_and_the_surroundings() -> Result<()> {
         .capture_probe(gpu, preview, &mut probe, (&origin, 0.), &empty, light)?;
     device.poll(wgpu::PollType::wait_indefinitely())?;
     assert!(probe.poll(gpu, preview, || 1.)?);
+    Ok((probe, around))
+}
 
+#[test]
+#[ignore = "requires a GPU adapter without a window"]
+fn a_pane_of_a_building_adds_the_sky_and_the_sun_at_a_low_angle() -> Result<()> {
+    let stage = stage()?;
+    let (device, queue, preview) = (&stage.device, &stage.queue, &stage.preview);
+    let (probe, around) = gray_surroundings(&stage)?;
+    let images = preview.upload_images(device, queue, &[texel([188, 188, 188, 255])]);
+    let clear = Blend::Glass { diffuse: [0.; 4] };
+    let shot = |blend, normal, [eye, target]: [[f32; 3]; 2], toward_light, opacity| {
+        let mesh = prepare_mesh(&room(normal))?;
+        let mut mesh = preview.upload(device, &mesh, &images, &[Some(0), None])?;
+        preview.set_mesh_blends(device, &mut mesh, &[(1, blend)])?;
+        let scene = SceneBatches {
+            surfaces: &[],
+            objects: Some(SceneInstances {
+                buffer: &InstanceBuffer::new(device, 1)?,
+                transforms: &[Instance::new([0.; 3], 1., 0.)],
+                batches: &[InstanceBatch {
+                    mesh: &mesh,
+                    instances: 0..1,
+                    opacity,
+                }],
+                individual_draws: false,
+            }),
+        };
+        let view = CameraView::look_at(eye, target, 1., [0.1, 50.])?
+            .with_sun_color([0.5, 0.25, 0.])
+            .with_gamma_curve(GammaCurve::new([1e6; 3])?);
+        stage.lit_pixel(&scene, &view, Some(&probe), toward_light)
+    };
+    let front = [[0., 0., 5.], [0.; 3]];
+    let (above, ahead) = ([0., 1., 0.], [0., 0., 1.]);
+    // It is clear from the front, even where the sun would be reflected.
+    let wall = shot(clear, TOWARD_EYE, front, ahead, 1.)?;
+    assert!(wall[0] > 0.1, "the wall is lit: {wall:?}");
+    near(shot(Blend::Pane, TOWARD_EYE, front, ahead, 1.)?, wall);
+    let added = |normal, toward_light, opacity| {
+        let without = shot(clear, normal, front, toward_light, opacity)?;
+        let with = shot(Blend::Pane, normal, front, toward_light, opacity)?;
+        anyhow::Ok([0, 1, 2].map(|i| with[i] - without[i]))
+    };
+    let edge = added([1., 0., 0.], above, 1.)?;
+    near(edge, [edge[0]; 3]);
+    assert!((0.7..1.01).contains(&(edge[0] / around)), "{edge:?}");
+    // 1.5 * (1 - 0.28)^3
+    let (low, share) = ([0.96, 0., 0.28], 0.56);
+    let sky = added(low, above, 1.)?;
+    near(sky, [edge[0] * share; 3]);
+    // The sun stands where the eye sees its reflection.
+    let reflected = [0.5376, 0., -0.8432];
+    let sunny = added(low, reflected, 1.)?;
+    near(sunny, [sky[0] + 0.5 * share, sky[1] + 0.25 * share, sky[2]]);
+    near(
+        added(low, reflected, 0.5)?,
+        sunny.map(|channel| channel * 0.5),
+    );
+    // The side that looks into the building is not drawn.
+    let inside = [[0., 0., 0.5], [0., 0., 5.]];
+    let out = shot(clear, TOWARD_EYE, inside, above, 1.)?;
+    near(shot(Blend::Pane, TOWARD_EYE, inside, above, 1.)?, out);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter without a window"]
+fn black_paint_reflects_the_sun_and_the_surroundings() -> Result<()> {
+    let stage = stage()?;
+    let gpu = (&stage.device, &stage.queue);
+    let (device, queue) = gpu;
+    let preview = &stage.preview;
+    let (probe, around) = gray_surroundings(&stage)?;
     let paint = preview.upload_image(device, queue, &texel([0, 0, 0, 255]));
     let full = preview.upload_image(device, queue, &texel([255; 4]));
     let none = preview.upload_image(device, queue, &texel([0, 0, 0, 255]));
