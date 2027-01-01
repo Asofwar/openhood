@@ -22,7 +22,7 @@ mod skin;
 pub use material::{IndicatorMaterial, MaterialVariant};
 pub use mesh::{
     Blend, DiffuseUse, DiffuseUses, Emission, FullBrightMaterial, GeometryState, Glow, LitRoom,
-    LitRoomPart, Mesh, MeshPart, TextureBinding,
+    LitRoomPart, Mesh, MeshPart, Shine, TextureBinding,
 };
 pub use particle_anim::{AnimMaterial, AnimVertex, ParticleAnimation, PARTICLE_ANIM_SHADER};
 pub use particle_jet::{

@@ -376,6 +376,8 @@ pub struct ObjectInstance {
     /// A plant that has no picture. Its mesh is never drawn and takes the clicks
     /// as long as the grown plant is there.
     pictureless: bool,
+    /// The light of a room shows no reflections.
+    in_room: bool,
     distance: f32,
 }
 
@@ -394,6 +396,8 @@ pub struct ObjectGroup {
     surface: materials::Surface,
     colors: Vec<Option<TextureFrame>>,
     overlays: Vec<Option<TextureFrame>>,
+    /// The maps of what the parts reflect.
+    shines: Vec<Option<TextureFrame>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -415,6 +419,8 @@ struct BatchKey {
     lod: u32,
     colors: Vec<Option<TextureFrame>>,
     overlays: Vec<Option<TextureFrame>>,
+    /// The maps of what the parts reflect.
+    shines: Vec<Option<TextureFrame>>,
     fullbright_placement: Option<Tgi>,
     /// The selected geometry state, if this LOD has it.
     geometry: Option<u32>,
@@ -423,8 +429,16 @@ struct BatchKey {
 }
 
 impl BatchKey {
+    fn without_shines(&self) -> Self {
+        Self {
+            shines: Vec::new(),
+            ..self.clone()
+        }
+    }
+
     fn images(&self) -> impl Iterator<Item = TextureFrame> + '_ {
-        self.colors.iter().chain(&self.overlays).flatten().copied()
+        let layers = self.overlays.iter().chain(&self.shines);
+        self.colors.iter().chain(layers).flatten().copied()
     }
 
     fn fullbright_part(&self, lod: &ColorLod, index: usize) -> Option<PartFullBright> {
@@ -476,6 +490,7 @@ impl ObjectGroup {
             lod: self.lod,
             colors: self.colors.clone(),
             overlays: self.overlays.clone(),
+            shines: self.shines.clone(),
             fullbright_placement,
             geometry: self
                 .surface
@@ -1840,6 +1855,7 @@ impl LotObjects {
                                     clickable,
                                     picture: 0.,
                                     pictureless: true,
+                                    in_room: placement.in_room,
                                     distance,
                                 },
                             );
@@ -1911,6 +1927,7 @@ impl LotObjects {
                             clickable,
                             picture,
                             pictureless: false,
+                            in_room: placement.in_room,
                             distance,
                         },
                     );
@@ -1942,6 +1959,7 @@ impl LotObjects {
                             clickable: true,
                             picture: 1.,
                             pictureless: false,
+                            in_room: placement.in_room,
                             distance: eye.distance(placement.position),
                         },
                     );
@@ -2071,7 +2089,7 @@ impl LotObjects {
     }
 }
 
-type GroupKey = (Tgi, usize, materials::Surface, Option<u64>, bool);
+type GroupKey = (Tgi, usize, materials::Surface, Option<u64>, [bool; 2]);
 
 fn add_to_group(
     groups: &mut BTreeMap<GroupKey, ObjectGroup>,
@@ -2089,7 +2107,7 @@ fn add_to_group(
             lod,
             surface.clone(),
             clock.as_ref().map(|pose| pose.guid),
-            meteor,
+            [meteor, instance.in_room],
         ))
         .or_insert_with(|| ObjectGroup {
             clock,
@@ -2102,6 +2120,7 @@ fn add_to_group(
             instances: Vec::new(),
             colors: Vec::new(),
             overlays: Vec::new(),
+            shines: Vec::new(),
         });
     group.distance = group.distance.min(distance);
     group.instances.push(instance);
@@ -2158,7 +2177,21 @@ fn resolve_colors(
     let mut refused = false;
     let mut held = Vec::new();
     let base_count = lod.colors.len() + lod.particle_jets.len();
-    let layers = overlays.iter().map(|key| (key.as_slice(), false));
+    let in_room = group.instances.iter().all(|instance| instance.in_room);
+    let shines: Vec<_> = (0..lod.mesh.parts.len())
+        .filter(|_| !in_room && assets.gpu.is_some_and(LotObjectGpu::shows_shine))
+        .map(|part| {
+            Some(
+                lod.diffuse_uses
+                    .part(part, group.surface.material)?
+                    .shine?
+                    .map,
+            )
+        })
+        .collect();
+    let shine_base = base_count + overlays.len();
+    let layers = overlays.iter().chain(&shines);
+    let layers = layers.map(|key| (key.as_slice(), false));
     for (index, (candidates, placement_diffuse)) in parts.chain(ramps).chain(layers).enumerate() {
         if index < lod.colors.len() {
             if group.surface.burned_glass
@@ -2186,12 +2219,19 @@ fn resolve_colors(
         let sources = replacement.into_iter().chain(authored);
         let mut color = None;
         for key in sources {
-            active.insert(key);
             let texture = TextureFrame {
                 key,
                 index: 0,
                 linear,
             };
+            if index >= shine_base
+                && (assets.gpu).is_some_and(|gpu| {
+                    !gpu.takes_shine() && gpu.resident_static_image(texture).is_none()
+                })
+            {
+                break;
+            }
+            active.insert(key);
             if let Some(bytes) = assets
                 .gpu
                 .and_then(|gpu| gpu.resident_static_image(texture))
@@ -2219,6 +2259,10 @@ fn resolve_colors(
                 match request.handle.state() {
                     AssetState::Loading => {
                         ready = false;
+                        break;
+                    }
+                    // Without room for its map an object is drawn as if it did not shine.
+                    AssetState::Failed(_) if index >= shine_base && request.handle.is_refused() => {
                         break;
                     }
                     AssetState::Failed(_) if frees && request.handle.is_refused() => {
@@ -2262,6 +2306,11 @@ fn resolve_colors(
         }
         if index < base_count {
             group.colors.push(color);
+        } else if index >= shine_base {
+            if color.is_some() && group.colors[index - shine_base].is_some() {
+                group.shines.resize(lod.mesh.parts.len(), None);
+                group.shines[index - shine_base] = color;
+            }
         } else if color.is_some() && group.colors[index - base_count].is_some() {
             group.overlays.resize(lod.mesh.parts.len(), None);
             group.overlays[index - base_count] = color;

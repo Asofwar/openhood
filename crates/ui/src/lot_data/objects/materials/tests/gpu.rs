@@ -18,7 +18,11 @@ struct View {
 
 impl View {
     fn new() -> Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        if cfg!(windows) {
+            descriptor.backends = wgpu::Backends::DX12;
+        }
+        let instance = wgpu::Instance::new(descriptor);
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
         let renderer = PreviewRenderer::new(&device, &queue);
@@ -232,6 +236,7 @@ fn a_material_state_colours_the_instance_that_selected_it() -> Result<()> {
         let diffuse = DiffuseUse {
             color: [0.5; 3],
             cutoff: 0.,
+            shine: None,
         };
         lod.diffuse_uses.states = vec![(STATE, 0, Some(diffuse))];
     };
@@ -258,6 +263,84 @@ fn a_material_state_colours_the_instance_that_selected_it() -> Result<()> {
         wilted(lod);
     })?;
     assert!(dark == draw(&mut house, &[(FIRST, STATE)])?);
+    Ok(())
+}
+
+/// A reflection is loaded for an object outdoors, and only while the card has room.
+#[test]
+#[ignore = "requires a GPU adapter without a window"]
+fn a_reflection_needs_an_object_outdoors_and_room_on_the_card() -> Result<()> {
+    use oh_formats::rcol::{DiffuseUse, Shine};
+    let pair = || {
+        Pair::with(|lod| {
+            let shine = Shine {
+                map: texture(lod.key, 4),
+                color: [1.; 3],
+                power: 20.,
+                offset: 0.1,
+                level: 0.,
+            };
+            let diffuse = DiffuseUse {
+                color: [1.; 3],
+                cutoff: 0.,
+                shine: Some(shine),
+            };
+            lod.diffuse_uses.states = vec![(STATE, 0, Some(diffuse))];
+        })
+    };
+    let mut view = View::new()?;
+    let settle = |pair: &mut Pair, gpu: &LotObjectGpu| -> Result<ObjectFrame> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let eye = (&pair.near, None, None);
+            let now = Instant::now();
+            let frame = (pair.objects)
+                .update_views(&pair.assets, eye, None, now, Some(gpu))
+                .main;
+            let ready = (frame.objects.values()).all(|state| *state == ObjectStatus::Ready);
+            if ready && !frame.groups.is_empty() {
+                return Ok(frame);
+            }
+            ensure!(Instant::now() < deadline, "{:?}", frame.objects);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let shining = |frame: &ObjectFrame| -> Vec<usize> {
+        let groups = frame.groups.iter().filter(|group| !group.shines.is_empty());
+        let instances = groups.flat_map(|group| &group.instances);
+        instances.map(|instance| instance.placement_index).collect()
+    };
+    let mut rooms = pair()?;
+    (rooms.objects).set_material_states(&[(FIRST, STATE), (SECOND, STATE)]);
+    rooms.objects.placements[0].in_room = true;
+    assert_eq!(shining(&settle(&mut rooms, &view.gpu)?), [1]);
+
+    let mut street = pair()?;
+    street.objects.set_material_states(&[(FIRST, STATE)]);
+    let frame = settle(&mut street, &view.gpu)?;
+    assert_eq!(shining(&frame), [0]);
+    let gpu = (&view.device, &view.queue);
+    let draw = |gpu_cache: &mut LotObjectGpu| -> Result<(usize, u64)> {
+        let mut placements = Vec::new();
+        let (drawn, _) = gpu_cache.prepare_with_terrain_shadow(
+            gpu,
+            &view.renderer,
+            &frame,
+            None,
+            Some(&mut placements),
+        )?;
+        Ok((drawn.stats.omitted_by_budget, drawn.stats.resident_bytes))
+    };
+    let (_, full) = draw(&mut view.gpu)?;
+    assert!(view.gpu.takes_shine());
+    // One byte less, and the object stays without its map, which is not loaded again.
+    let mut tight = LotObjectGpu::new(&view.device, 2, full - 1)?;
+    assert_eq!(draw(&mut tight)?.0, 0);
+    assert!(!tight.takes_shine());
+    assert!(shining(&settle(&mut street, &tight)?).is_empty());
+    tight.set_budget(full + (1 << 20));
+    draw(&mut tight)?;
+    assert!(tight.takes_shine());
     Ok(())
 }
 
@@ -421,6 +504,125 @@ fn installed_named_materials_render_and_reset_across_lods() -> Result<()> {
             "{key}: {changes:?}"
         );
     }
+    Ok(())
+}
+
+/// The black saloon of the townspeople under the clear noon sky of the installation.
+/// `OPENHOOD_TEST_SHINE_OUTPUT` names a folder for the two pictures.
+#[test]
+#[ignore = "requires the installed game and a GPU"]
+fn the_paint_of_the_installed_car_shines_with_advanced_rendering() -> Result<()> {
+    use crate::lot_data::{installed::daylight, objects::open_assets};
+    use crate::viewer_data::{self, load_geometry, TextureOptions};
+    use oh_assets::catalog::Catalog;
+    use oh_render::preview::{GammaCurve, MirrorMode, SceneProbe, SkyGradient};
+    use std::path::PathBuf;
+    const SIDE: u32 = 512;
+
+    let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
+    let root = PathBuf::from(root);
+    let install = oh_vfs::GameInstall::discover(&root)?;
+    let vfs = Vfs::new(install.sources().to_vec())?;
+    let model: Tgi = "01661233:00000001:0000000000F7EECA".parse()?;
+    let (_, _, levels) = load_geometry(&vfs, &Catalog::new(&vfs, 0)?, model)?;
+    let sky = daylight::clear_noon_sky(&root, 0.)?;
+    let gradient = SkyGradient::new(sky.colors, sky.toward_sun)?.with_world_dome([0.; 3], 0.)?;
+    let dome = daylight::clear_noon_probe_dome(&root)?.context("no dome")?;
+    let (fallback, _) = viewer_data::load_default_diffuse_probe(&vfs, 64, 256 * 1024)?;
+    let (reference, _) = viewer_data::load_sky_reflection_placeholder(&vfs, 256, 2 << 20)?;
+    let options = TextureOptions {
+        bc: false,
+        max_dimension: 4096,
+    };
+    let assets = open_assets(vfs, 2, 512 << 20, 0, options)?;
+    let mut lot = demo::courtyard();
+    lot.objects.truncate(1);
+    let object = &mut lot.objects[0];
+    object.model.0 = model;
+    (object.position, object.yaw, object.scale) = ([4., 0., 4.], 0., 1.);
+    let mut objects = LotObjects::new(&lot, 10.)?;
+    let camera = lod_view(&mut objects, &levels, 0, Vec3::new(1., 0.5, 0.8), 2.5)?
+        .with_sun_color([1.; 3])
+        .with_gamma_curve(GammaCurve::new([2.2; 3])?);
+
+    let mut view = View::new()?;
+    let gpu = (&view.device, &view.queue);
+    let scene = SceneRenderer::new(&view.device, &view.renderer, Default::default())?;
+    let light = SceneLight {
+        toward_light: sky.toward_sun,
+        shadows: false,
+        ..Default::default()
+    };
+    let mut probe = SceneProbe::new(&view.device, &view.renderer, 64)?;
+    probe.configure_exterior_diffuse(dome, fallback)?;
+    probe.configure_capture_sky(gradient, reference);
+    probe.prepare_diffuse_fallback(gpu)?;
+    probe.set_raw_capture_color(true);
+    let empty = SceneBatches {
+        surfaces: &[],
+        objects: None,
+    };
+    scene.capture_probe(
+        gpu,
+        &view.renderer,
+        &mut probe,
+        (&camera, 0.),
+        &empty,
+        light,
+    )?;
+    view.device.poll(wgpu::PollType::wait_indefinitely())?;
+    ensure!(probe.poll(gpu, &view.renderer, || 1.)?, "no capture");
+
+    let mut pictures = Vec::new();
+    for mode in [MirrorMode::Exterior, MirrorMode::Sharp] {
+        view.gpu = LotObjectGpu::new(&view.device, 2, 512 << 20)?.with_mirror_mode(mode);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let frame = loop {
+            let eye = (&camera, None, None);
+            let now = Instant::now();
+            let frame = objects
+                .update_views(&assets, eye, None, now, Some(&view.gpu))
+                .main;
+            let ready = frame
+                .objects
+                .values()
+                .all(|state| *state == ObjectStatus::Ready);
+            if !frame.groups.is_empty() && ready {
+                break frame;
+            }
+            ensure!(Instant::now() < deadline, "{:?}", frame.objects);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let missing = &frame.missing_textures;
+        ensure!(missing.is_empty(), "missing textures: {missing:?}");
+        let gpu = (&view.device, &view.queue);
+        let validation = view.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let target = RenderTarget::new(&view.device, [SIDE; 2]);
+        let objects = view.gpu.prepare(gpu, &view.renderer, &frame)?;
+        let batches = SceneBatches {
+            surfaces: &[],
+            objects: Some(objects.scene_instances()),
+        };
+        let eye = (&camera, 0., Some(&probe));
+        scene.draw_with_probe(gpu, &view.renderer, &target, eye, &batches, light)?;
+        pictures.push(view.read(&target, validation)?);
+    }
+    if let Some(folder) = std::env::var_os("OPENHOOD_TEST_SHINE_OUTPUT").map(PathBuf::from) {
+        for (name, pixels) in ["off", "on"].iter().zip(&pictures) {
+            let path = folder.join(format!("car-{name}.png"));
+            image::save_buffer(path, pixels, SIDE, SIDE, image::ColorType::Rgba8)?;
+        }
+    }
+    let pixels = |index: usize| pictures[index].as_chunks::<4>().0.iter();
+    let pairs = || pixels(0).zip(pixels(1));
+    let brighter = pairs()
+        .filter(|(off, on)| on[2] > off[2].saturating_add(20))
+        .count();
+    let darker = pairs()
+        .filter(|(off, on)| on[2].saturating_add(2) < off[2])
+        .count();
+    eprintln!("brighter {brighter} darker {darker}");
+    assert!(brighter > 5_000 && darker == 0, "{brighter} and {darker}");
     Ok(())
 }
 

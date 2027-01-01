@@ -1,11 +1,11 @@
 //! Parts that mix with the solid scene, on a wall behind a pane.
 use anyhow::Result;
-use oh_formats::rcol::{Blend, Mesh, MeshPart};
+use oh_formats::rcol::{Blend, Mesh, MeshPart, Shine};
 use oh_render::preview::{
     prepare_mesh, wgpu, CameraView, CascadeSettings, GammaCurve, GpuMesh, Instance, InstanceBatch,
     InstanceBuffer, PixelLayout, PreparedCube, PreparedTexture, PreviewRenderer, RenderTarget,
-    SceneBatches, SceneInstances, SceneLight, SceneRenderer, SceneSurface, SeaMaterialSource,
-    SeaProfile, StaticBatch, TerrainFog, WaterLight,
+    SceneBatches, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneSurface,
+    SeaMaterialSource, SeaProfile, StaticBatch, TerrainFog, WaterLight,
 };
 
 const CORNERS: [[f32; 2]; 4] = [[-9., -9.], [9., -9.], [9., 9.], [-9., 9.]];
@@ -49,7 +49,11 @@ struct Stage {
 }
 
 fn stage() -> Result<Stage> {
-    let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    if cfg!(windows) {
+        descriptor.backends = wgpu::Backends::DX12;
+    }
+    let gpu = wgpu::Instance::new(descriptor);
     let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
     let preview = PreviewRenderer::new(&device, &queue);
@@ -147,15 +151,33 @@ impl Stage {
     }
 
     fn pixel(&self, scene: &SceneBatches<'_>, view: &CameraView) -> Result<[f32; 3]> {
+        self.lit_pixel(scene, view, None, SceneLight::default().toward_light)
+    }
+
+    fn lit_pixel(
+        &self,
+        scene: &SceneBatches<'_>,
+        view: &CameraView,
+        probe: Option<&SceneProbe>,
+        toward_light: [f32; 3],
+    ) -> Result<[f32; 3]> {
         let (device, queue) = (&self.device, &self.queue);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let target = RenderTarget::new(device, [1; 2]);
         let light = SceneLight {
+            toward_light,
             shadows: false,
             ..Default::default()
         };
-        self.renderer
-            .draw((device, queue), &self.preview, &target, view, scene, light)?;
+        let gpu = (device, queue);
+        self.renderer.draw_with_probe(
+            gpu,
+            &self.preview,
+            &target,
+            (view, 0., probe),
+            scene,
+            light,
+        )?;
         let pixel = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 4,
@@ -453,7 +475,13 @@ fn a_material_has_its_own_factor_and_holes() -> Result<()> {
         };
         stage.shot(&scene, [0., 0., 5.], [0.; 3], None)
     };
-    let material = |color, cutoff| shot(SceneSurface::Material { color, cutoff });
+    let material = |color, cutoff| {
+        shot(SceneSurface::Material {
+            color,
+            cutoff,
+            shine: None,
+        })
+    };
     let behind = shot(SceneSurface::Object)?;
     assert_eq!((behind[0], behind[2]), (0., 0.));
     // The map alone would leave a hole. The material decides.
@@ -465,5 +493,98 @@ fn a_material_has_its_own_factor_and_holes() -> Result<()> {
     for (value, expected) in wilted.iter().zip([0.5, 0.25, 0.]) {
         assert!((value - white[0] * expected).abs() < 0.01, "{wilted:?}");
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter without a window"]
+fn black_paint_reflects_the_sun_and_the_surroundings() -> Result<()> {
+    let stage = stage()?;
+    let gpu = (&stage.device, &stage.queue);
+    let (device, queue) = gpu;
+    let preview = &stage.preview;
+    // The surroundings are the colour that an empty scene is cleared to.
+    let around = 32. / 255.;
+    let mut probe = SceneProbe::new(device, preview, 16)?;
+    let black = PreparedCube {
+        faces: std::array::from_fn(|_| vec![texel([0, 0, 0, 255])]),
+    };
+    probe.configure_exterior_diffuse([[0.; 3]; 2], black)?;
+    probe.prepare_diffuse_fallback(gpu)?;
+    probe.set_raw_capture_color(true);
+    let empty = SceneBatches {
+        surfaces: &[],
+        objects: None,
+    };
+    let origin = CameraView::look_at([0., 0., 3.], [0.; 3], 1., [0.1, 100.])?;
+    let light = SceneLight::default();
+    stage
+        .renderer
+        .capture_probe(gpu, preview, &mut probe, (&origin, 0.), &empty, light)?;
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    assert!(probe.poll(gpu, preview, || 1.)?);
+
+    let paint = preview.upload_image(device, queue, &texel([0, 0, 0, 255]));
+    let full = preview.upload_image(device, queue, &texel([255; 4]));
+    let none = preview.upload_image(device, queue, &texel([0, 0, 0, 255]));
+    let polished = |map: Option<&_>, power, eye, toward_light| {
+        let shine = Shine {
+            map: "00000000:00000000:0000000000000000".parse()?,
+            color: [1., 0.5, 1.],
+            power,
+            offset: 0.5,
+            level: 1.,
+        };
+        let style = SceneSurface::Material {
+            color: [1.; 3],
+            cutoff: 0.,
+            shine: map.map(|map| (map, shine)),
+        };
+        let slots = [(&paint, None, style)];
+        let images = preview.bind_scene_images(device, slots);
+        let mesh = prepare_mesh(&room([0., 0., 1.]))?;
+        let mesh = preview.upload(device, &mesh, &images, &[Some(0), Some(0)])?;
+        let scene = SceneBatches {
+            surfaces: &[],
+            objects: Some(SceneInstances {
+                buffer: &InstanceBuffer::new(device, 1)?,
+                transforms: &[Instance::new([0.; 3], 1., 0.)],
+                batches: &[InstanceBatch {
+                    mesh: &mesh,
+                    instances: 0..1,
+                    opacity: 1.,
+                }],
+                individual_draws: false,
+            }),
+        };
+        let view = CameraView::look_at(eye, [0., 0., 1.], 1., [0.1, 50.])?
+            .with_gamma_curve(GammaCurve::new([1e6; 3])?);
+        stage.lit_pixel(&scene, &view, Some(&probe), toward_light)
+    };
+    let shot = |map, eye, toward_light| polished(map, 200., eye, toward_light);
+    let (front, aside) = ([0., 0., 5.], [3., 0., 1.5]);
+    let (behind, ahead) = ([0., 0., -1.], [0., 0., 1.]);
+    // Without a map for it the paint stays black, and a black map hides all.
+    near(shot(None, front, ahead)?, [0.; 3]);
+    near(shot(Some(&none), front, ahead)?, [0.; 3]);
+    let colour = |share: f32| [share, share * 0.5, share];
+    // One pixel sees much of the cube, and its smallest levels are darker at the corners.
+    let middle = shot(Some(&full), front, behind)?;
+    near(middle, colour(middle[0]));
+    assert!((0.35..0.51).contains(&(middle[0] / around)), "{middle:?}");
+    // At a low angle the surroundings show in full.
+    let edge = shot(Some(&full), aside, behind)?;
+    near(edge, colour(edge[0]));
+    assert!((0.7..1.01).contains(&(edge[0] / around)), "{edge:?}");
+    // The sun stands where the eye sees its reflection, and then elsewhere.
+    near(shot(Some(&full), front, ahead)?, [1., 0.5 + middle[1], 1.]);
+    near(shot(Some(&full), front, [0.6, 0., 0.8])?, middle);
+    // Without a power the whole lit side shines, also away from the reflection.
+    let low = [0.96, 0., 0.28];
+    near(shot(Some(&full), aside, low)?, edge);
+    near(
+        polished(Some(&full), 0., aside, low)?,
+        [1., 0.5 + edge[1], 1.],
+    );
     Ok(())
 }

@@ -52,6 +52,8 @@ pub struct LotObjectGpu {
     scene_probe_bytes: u64,
     indicator_bytes: u64,
     plants: PlantCache,
+    /// The room that a map of a reflection lacked in the last main view.
+    shine_lacks: Option<u64>,
 }
 
 /// A prepared and budgeted instance stream for the common scene passes.
@@ -100,7 +102,7 @@ impl PreparedObjectDraw<'_> {
 
 #[derive(Default)]
 struct DrawPlan {
-    batches: BTreeMap<BatchKey, Range<u32>>,
+    batches: Vec<(BatchKey, Range<u32>)>,
     /// Each fading object has a batch of its own.
     fading: Vec<FadingObject>,
     /// Pictures of grown plants, each drawn by its share.
@@ -127,6 +129,12 @@ struct Picture {
 }
 
 impl DrawPlan {
+    fn keys(&mut self) -> impl Iterator<Item = &mut BatchKey> {
+        let pictures = self.pictures.iter_mut().map(|picture| &mut picture.object);
+        let single = self.fading.iter_mut().chain(pictures);
+        (self.batches.iter_mut().map(|(key, _)| key)).chain(single.map(|object| &mut object.key))
+    }
+
     /// Draws the pictures by their share. A plant whose triangles did not fit
     /// into this frame shows its whole picture instead.
     fn place_pictures(&mut self, dropped: &BTreeSet<usize>) {
@@ -155,7 +163,9 @@ impl DrawPlan {
     fn into_batches(self) -> (Vec<(BatchKey, Range<u32>, f32)>, usize) {
         let mut fading = self.fading;
         fading.sort_by(|a, b| b.distance.total_cmp(&a.distance));
-        let mut batches: Vec<_> = (self.batches.into_iter())
+        let mut solid = self.batches;
+        solid.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut batches: Vec<_> = (solid.into_iter())
             .map(|(key, instances)| (key, instances, 1.))
             .collect();
         batches.extend(fading.into_iter().map(|object| {
@@ -174,6 +184,9 @@ struct CachePlan<'a> {
     meshes: BTreeMap<BatchKey, (&'a ColorLod, Option<&'a PosedClock>)>,
     images: BTreeMap<TextureFrame, (u64, Option<Upload<'a>>)>,
     bytes: u64,
+    /// The drawn batches with a map of what they reflect, from near to far. The
+    /// plan holds them without it until [`Self::add_shines`].
+    shining: Vec<BatchKey>,
 }
 
 /// GPU bytes of object color images, including the mip levels generated on upload.
@@ -205,6 +218,27 @@ fn mesh_bytes(lod: &ColorLod, key: &BatchKey) -> u64 {
 }
 
 impl<'a> CachePlan<'a> {
+    /// What the plan takes once it also holds this mesh and its images.
+    fn bytes_with(
+        &self,
+        frame: &ObjectFrame,
+        lod: &ColorLod,
+        key: &BatchKey,
+        images: &BTreeSet<TextureFrame>,
+    ) -> u64 {
+        let mesh = if self.meshes.contains_key(key) {
+            0
+        } else {
+            mesh_bytes(lod, key)
+        };
+        let images: u64 = images
+            .iter()
+            .filter(|key| !self.images.contains_key(*key))
+            .map(|&key| frame.planned_image(key).0)
+            .sum();
+        self.bytes.saturating_add(mesh).saturating_add(images)
+    }
+
     fn draw(
         &mut self,
         frame: &'a ObjectFrame,
@@ -222,34 +256,19 @@ impl<'a> CachePlan<'a> {
             let model = &frame.models[&group.key];
             let lod = &model.lods[group.lod_index];
             let key = group.batch_key(model);
-            let image_keys: BTreeSet<_> = group
-                .colors
-                .iter()
-                .chain(&group.overlays)
-                .flatten()
-                .copied()
-                .collect();
-            let mesh_bytes = if self.meshes.contains_key(&key) {
-                0
-            } else {
-                mesh_bytes(lod, &key)
-            };
-            let images_bytes: u64 = image_keys
-                .iter()
-                .filter(|key| !self.images.contains_key(*key))
-                .map(|&key| frame.planned_image(key).0)
-                .sum();
-            let bytes = self
-                .bytes
-                .saturating_add(mesh_bytes)
-                .saturating_add(images_bytes);
+            let plain = key.without_shines();
+            let image_keys: BTreeSet<_> = plain.images().collect();
+            let bytes = self.bytes_with(frame, lod, &plain, &image_keys);
             if bytes > budget {
                 plan.stats.omitted_by_budget += group.instances.len();
                 continue;
             }
             self.bytes = bytes;
+            if !key.shines.is_empty() {
+                self.shining.push(key.clone());
+            }
             self.meshes
-                .entry(key.clone())
+                .entry(plain)
                 .or_insert((lod, group.clock.as_ref()));
             for image in image_keys {
                 self.images
@@ -290,11 +309,65 @@ impl<'a> CachePlan<'a> {
                     pictureless: instance.pictureless,
                 }));
             if !opaque.is_empty() {
-                plan.batches.insert(key, start..end);
+                plan.batches.push((key, start..end));
             }
             plan.stats.omitted_by_budget += group.instances.len() - count;
         }
         plan
+    }
+
+    /// Gives the maps of reflections the room that the objects leave, the nearest
+    /// `wishes` first. The others are drawn as if they did not shine. Returns the
+    /// least room that one of them lacked.
+    fn add_shines(
+        &mut self,
+        frame: &'a ObjectFrame,
+        wishes: Vec<BatchKey>,
+        budget: u64,
+        plans: &mut [&mut DrawPlan],
+    ) -> Option<u64> {
+        let mut users = BTreeMap::<BatchKey, BTreeSet<BatchKey>>::new();
+        if !wishes.is_empty() {
+            for key in plans.iter_mut().flat_map(|plan| plan.keys()) {
+                let users = users.entry(key.without_shines()).or_default();
+                users.insert(key.clone());
+            }
+        }
+        let mut granted = BTreeSet::new();
+        let mut lacked = None;
+        for key in wishes {
+            let plain = key.without_shines();
+            let Some(&(lod, clock)) = self.meshes.get(&plain) else {
+                continue;
+            };
+            // The mesh is there twice if others still draw it without this map.
+            let shared = (users.get(&plain).into_iter().flatten())
+                .any(|user| *user != key && !granted.contains(user));
+            let images: BTreeSet<_> = (key.images())
+                .filter(|image| !self.images.contains_key(image))
+                .collect();
+            let bytes = (images.iter().map(|&image| frame.planned_image(image).0)).sum::<u64>()
+                + if shared { mesh_bytes(lod, &key) } else { 0 };
+            if self.bytes.saturating_add(bytes) > budget {
+                lacked = Some(lacked.map_or(bytes, |least: u64| least.min(bytes)));
+                continue;
+            }
+            self.bytes += bytes;
+            for image in images {
+                self.images.insert(image, frame.planned_image(image));
+            }
+            if !shared {
+                self.meshes.remove(&plain);
+            }
+            self.meshes.insert(key.clone(), (lod, clock));
+            granted.insert(key);
+        }
+        for key in plans.iter_mut().flat_map(|plan| plan.keys()) {
+            if !key.shines.is_empty() && !granted.contains(key) {
+                key.shines.clear();
+            }
+        }
+        lacked
     }
 }
 
@@ -409,6 +482,7 @@ impl LotObjectGpu {
             scene_probe_bytes: 0,
             indicator_bytes: 0,
             plants: PlantCache::default(),
+            shine_lacks: None,
         })
     }
 
@@ -430,6 +504,17 @@ impl LotObjectGpu {
         self.buffer = InstanceBuffer::new(device, count)?;
         self.capacity = count;
         Ok(())
+    }
+
+    /// The minimum shader tier has no reflections on objects.
+    pub(super) fn shows_shine(&self) -> bool {
+        matches!(self.mirror_mode, MirrorMode::Sharp)
+    }
+
+    /// Whether the card has room for another map of a reflection. Otherwise the
+    /// map would only take the memory of the CPU from the other images.
+    pub(super) fn takes_shine(&self) -> bool {
+        self.shine_lacks.is_none()
     }
 
     pub(in crate::lot_data) fn with_mirror_mode(mut self, mode: MirrorMode) -> Self {
@@ -525,11 +610,13 @@ impl LotObjectGpu {
             meshes: BTreeMap::new(),
             images: BTreeMap::new(),
             bytes: self.fixed_bytes() - self.buffer.bytes() + transform_bytes,
+            shining: Vec::new(),
         };
         shared.bytes -= self.plants.bytes();
         self.transforms.clear();
         self.shadow_transforms.clear();
         let limits = (self.capacity, self.budget);
+        let main_view = placements.is_some();
         let mut main = shared.draw(frame, limits, &mut self.transforms, placements);
         // Main-view atlas frames have priority over additional shadow casters.
         let has_billboards = self.buffer.supports_billboards();
@@ -543,7 +630,8 @@ impl LotObjectGpu {
         if main_billboards {
             shared.bytes += billboard_bytes;
         }
-        let shadow =
+        let wishes = std::mem::take(&mut shared.shining);
+        let mut shadow =
             shadow.map(|frame| shared.draw(frame, limits, &mut self.shadow_transforms, None));
         let need_billboards = main_billboards
             || (self
@@ -551,6 +639,19 @@ impl LotObjectGpu {
                 .iter()
                 .any(Instance::uses_billboard_frames)
                 && fits_billboards(shared.bytes));
+        // The maps of reflections come last, also after the grown plants.
+        let mut reserved = self.plants.bytes();
+        if need_billboards && !main_billboards {
+            reserved += billboard_bytes;
+        }
+        let shine_limit = self.budget.saturating_sub(reserved);
+        let mut plans: Vec<_> = std::iter::once(&mut main).chain(&mut shadow).collect();
+        let lacked = shared.add_shines(frame, wishes, shine_limit, &mut plans);
+        // A reflection or a probe sees other objects and decides nothing here.
+        if main_view {
+            let room = shine_limit.saturating_sub(shared.bytes);
+            self.shine_lacks = lacked.or(self.shine_lacks.filter(|&bytes| bytes > room));
+        }
         if !need_billboards {
             self.buffer.disable_billboards();
         }
@@ -652,28 +753,42 @@ impl LotObjectGpu {
                             let [r, g, b] = diffuse.color;
                             [r, g, b, diffuse.cutoff].map(f32::to_bits)
                         });
-                        *indices.entry((base, overlay, bits)).or_insert_with(|| {
-                            let style = if key.video == Some(base.key) {
-                                SceneSurface::Screen
-                            } else if let Some((_, ice, bits)) =
-                                key.sculpture.filter(|s| s.0 == base.key)
-                            {
-                                SceneSurface::Sculpture {
-                                    ice,
-                                    parameters: bits.map(f32::from_bits),
-                                }
-                            } else if let Some(DiffuseUse { color, cutoff }) = diffuse {
-                                SceneSurface::Material { color, cutoff }
-                            } else {
-                                SceneSurface::Object
-                            };
-                            slots.push((
-                                &self.images[&base].0,
-                                overlay.map(|image| &self.images[&image].0),
-                                style,
-                            ));
-                            slots.len() - 1
-                        })
+                        let shine = key.shines.get(part).copied().flatten();
+                        let shine = shine.zip(diffuse.and_then(|diffuse| diffuse.shine));
+                        let shine_key = shine.map(|(map, shine)| {
+                            let [r, g, b] = shine.color;
+                            let numbers = [r, g, b, shine.power, shine.offset, shine.level];
+                            (map, numbers.map(f32::to_bits))
+                        });
+                        *indices
+                            .entry((base, overlay, bits, shine_key))
+                            .or_insert_with(|| {
+                                let style = if key.video == Some(base.key) {
+                                    SceneSurface::Screen
+                                } else if let Some((_, ice, bits)) =
+                                    key.sculpture.filter(|s| s.0 == base.key)
+                                {
+                                    SceneSurface::Sculpture {
+                                        ice,
+                                        parameters: bits.map(f32::from_bits),
+                                    }
+                                } else if let Some(DiffuseUse { color, cutoff, .. }) = diffuse {
+                                    SceneSurface::Material {
+                                        color,
+                                        cutoff,
+                                        shine: shine
+                                            .map(|(map, shine)| (&self.images[&map].0, shine)),
+                                    }
+                                } else {
+                                    SceneSurface::Object
+                                };
+                                slots.push((
+                                    &self.images[&base].0,
+                                    overlay.map(|image| &self.images[&image].0),
+                                    style,
+                                ));
+                                slots.len() - 1
+                            })
                     })
                 })
                 .collect();
@@ -933,6 +1048,7 @@ mod tests {
             lod: 0,
             colors: images.iter().map(|&id| Some(image(id))).collect(),
             overlays: Vec::new(),
+            shines: Vec::new(),
             geometry: None,
             material: None,
             fullbright_placement: None,
@@ -1130,6 +1246,7 @@ mod tests {
             distance: 0.,
             surface: Default::default(),
             overlays: Vec::new(),
+            shines: Vec::new(),
             colors: vec![Some(TextureFrame {
                 key: authored,
                 index: 1,
@@ -1213,6 +1330,7 @@ mod tests {
             clickable,
             picture: 1.,
             pictureless: false,
+            in_room: false,
             distance: 0.,
         };
         let frame = ObjectFrame {
@@ -1244,6 +1362,7 @@ mod tests {
                 distance: 0.,
                 surface: Default::default(),
                 overlays: Vec::new(),
+                shines: Vec::new(),
                 colors: Vec::new(),
             }],
             models: BTreeMap::from([(mesh, FrameModel::Resident(Arc::new(model)))]),
@@ -1253,6 +1372,7 @@ mod tests {
             meshes: BTreeMap::new(),
             images: BTreeMap::new(),
             bytes: 0,
+            shining: Vec::new(),
         };
         let (mut transforms, mut placements) = (Vec::new(), Vec::new());
         let mut plan = |dropped: &[usize]| {
@@ -1270,7 +1390,7 @@ mod tests {
                 .iter()
                 .map(|tree| (tree.instance, tree.opacity))
                 .collect();
-            assert_eq!(plan.batches.values().next(), Some(&(0..1)));
+            assert_eq!(plan.batches[0].1, 0..1);
             let (batches, drawn) = plan.into_batches();
             let clicks: Vec<_> = batches[drawn..]
                 .iter()
@@ -1319,6 +1439,7 @@ mod tests {
             meshes: BTreeMap::new(),
             images: BTreeMap::new(),
             bytes: 0,
+            shining: Vec::new(),
         };
         let mut camera_transforms = Vec::new();
         let mut placements = Vec::new();
@@ -1351,6 +1472,99 @@ mod tests {
         assert_eq!(camera_transforms.len(), 1);
         assert_eq!(main.stats.omitted_by_budget, 0);
         assert_eq!(cache.meshes.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reflections_take_only_the_room_that_all_objects_leave() -> Result<()> {
+        let image = |instance| TextureFrame {
+            key: Tgi {
+                type_id: types::DDS,
+                group: 0,
+                instance,
+            },
+            index: 0,
+            linear: false,
+        };
+        let mut models = demo::courtyard().objects;
+        models.dedup_by_key(|object| object.model.0);
+        let mut frame = ObjectFrame::default();
+        // The third one is the first again, where nothing is reflected.
+        for (index, object) in [0, 1, 0].into_iter().enumerate() {
+            let key = models[object].model.0;
+            let lods = demo::model(key)?.expect("demo model");
+            let parts = lods[0].mesh.parts.len();
+            let model = ObjectModel {
+                lods,
+                radius: 0.,
+                fade: None,
+            };
+            let model = FrameModel::Resident(Arc::new(model));
+            frame.models.insert(key, model);
+            let shines = match index {
+                2 => Vec::new(),
+                _ => vec![Some(image(10 + object as u64)); parts],
+            };
+            frame.groups.push(ObjectGroup {
+                clock: None,
+                meteor: false,
+                key,
+                lod: 0,
+                instances: vec![ObjectInstance {
+                    id: index as u32,
+                    model: key,
+                    transform: Instance::new([0.; 3], 1., 0.),
+                    placement_index: index,
+                    opacity: 1.,
+                    clickable: true,
+                    picture: 1.,
+                    pictureless: false,
+                    in_room: index == 2,
+                    distance: index as f32,
+                }],
+                lod_index: 0,
+                distance: index as f32,
+                surface: Default::default(),
+                overlays: Vec::new(),
+                shines,
+                colors: vec![Some(image(object as u64)); parts],
+            });
+        }
+        for (id, bytes) in [(0, 100), (1, 100), (10, 1000), (11, 50)] {
+            frame.resident_images.insert(image(id), bytes);
+        }
+        let plan = |budget| {
+            let mut cache = CachePlan {
+                meshes: BTreeMap::new(),
+                images: BTreeMap::new(),
+                bytes: 0,
+                shining: Vec::new(),
+            };
+            let mut plan = cache.draw(&frame, (3, budget), &mut Vec::new(), None);
+            let plain = cache.bytes;
+            let wishes = std::mem::take(&mut cache.shining);
+            let lacked = cache.add_shines(&frame, wishes, budget, &mut [&mut plan]);
+            assert!(cache.bytes <= budget);
+            assert!(plan
+                .batches
+                .iter()
+                .all(|(k, _)| cache.meshes.contains_key(k)));
+            let shines: Vec<_> = (plan.batches.iter())
+                .map(|(key, _)| !key.shines.is_empty())
+                .collect();
+            (plan.stats.omitted_by_budget, shines, lacked, plain)
+        };
+        let (omitted, shines, lacked, plain) = plan(u64::MAX);
+        assert_eq!((omitted, lacked), (0, None));
+        assert_eq!(shines, [true, true, false]);
+        // No map takes the place of an object, however near its own one is.
+        let (omitted, shines, lacked, _) = plan(plain);
+        assert_eq!((omitted, lacked), (0, Some(50)));
+        assert_eq!(shines, [false; 3]);
+        // The first mesh would be there twice, with its map and without.
+        let (omitted, shines, lacked, _) = plan(plain + 1000);
+        assert_eq!((omitted, shines), (0, vec![false, true, false]));
+        assert!(lacked > Some(1000));
         Ok(())
     }
 

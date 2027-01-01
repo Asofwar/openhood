@@ -30,6 +30,10 @@ struct AuthoredMaterial {
     // Factor of the diffuse map, and one plus the alpha of the map below which the
     // surface has holes. Zero for a material without either.
     diffuse_use: vec4<f32>,
+    // Factor of the reflection and one plus the exponent of the highlight. Zero without.
+    shine: vec4<f32>,
+    // Share of the surroundings seen straight on, and the sharpest level of their cube.
+    shine_probe: vec4<f32>,
 }
 @group(1) @binding(4) var<uniform> authored_material: AuthoredMaterial;
 @group(1) @binding(6) var material_aux: texture_2d<f32>;

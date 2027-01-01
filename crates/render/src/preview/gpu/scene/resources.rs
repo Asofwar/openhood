@@ -7,6 +7,7 @@ use super::super::{particle_jet, precipitation, sea};
 use super::gamma::GammaBlit;
 use super::occults::{OccultSurface, SURFACES};
 use super::plants::PlantPipelines;
+use super::probe::SceneProbe;
 use super::sky::{SkyMaterial, SkyPass};
 use super::{
     fullbright_vertex_layouts, lightmap_vertex_layouts, vertex_entry, vertex_layouts,
@@ -254,6 +255,7 @@ pub(super) struct Resources {
 
 struct DiffuseLighting {
     diffuse: TextureView,
+    specular: Option<TextureView>,
     terrain: TextureView,
     bind: BindGroup,
 }
@@ -278,7 +280,7 @@ impl Resources {
             shadow_view(device, &view_layout, layer)
         });
         let lighting =
-            lighting_bindings.bind(device, &lighting_buffer, &shadow_views[0].layer, None);
+            lighting_bindings.bind(device, &lighting_buffer, &shadow_views[0].layer, [None; 2]);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Lot lighting and shadow shaders"),
             source: ShaderSource::Wgsl(
@@ -670,13 +672,16 @@ impl Resources {
         &'a self,
         device: &Device,
         terrain: Option<&'a TerrainShadowView>,
-        diffuse: Option<&TextureView>,
+        probe: Option<&SceneProbe>,
     ) -> Cow<'a, BindGroup> {
         let mut cache = self
             .diffuse_lighting
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some(diffuse) = diffuse else {
+        let specular = probe
+            .and_then(SceneProbe::captured_cube)
+            .map(|cube| &cube.1);
+        let Some(diffuse) = probe.and_then(SceneProbe::diffuse_cube) else {
             *cache = None;
             return Cow::Borrowed(terrain.map_or(&self.lighting, |view| &view.lighting));
         };
@@ -684,14 +689,19 @@ impl Resources {
         if let Some(cached) = cache
             .as_ref()
             .filter(|cached| &cached.diffuse == diffuse && &cached.terrain == terrain)
+            .filter(|cached| cached.specular.as_ref() == specular)
         {
             return Cow::Owned(cached.bind.clone());
         }
-        let bind =
-            self.lighting_bindings
-                .bind(device, &self.lighting_buffer, terrain, Some(diffuse));
+        let bind = self.lighting_bindings.bind(
+            device,
+            &self.lighting_buffer,
+            terrain,
+            [Some(diffuse), specular],
+        );
         *cache = Some(DiffuseLighting {
             diffuse: diffuse.clone(),
+            specular: specular.cloned(),
             terrain: terrain.clone(),
             bind: bind.clone(),
         });
@@ -708,9 +718,12 @@ impl Resources {
             let texture = shadow_texture(device, "Terrain shadow depth map", resolution, 1);
             let layer = texture.create_view(&TextureViewDescriptor::default());
             let shadow = shadow_view(device, &self.view_layout, layer);
-            let lighting =
-                self.lighting_bindings
-                    .bind(device, &self.lighting_buffer, &shadow.layer, None);
+            let lighting = self.lighting_bindings.bind(
+                device,
+                &self.lighting_buffer,
+                &shadow.layer,
+                [None; 2],
+            );
             TerrainShadowView { shadow, lighting }
         })
     }
@@ -762,6 +775,11 @@ impl LightingBindings {
             view_dimension,
             multisampled: false,
         };
+        let cube = BindingType::Texture {
+            sample_type: TextureSampleType::Float { filterable: true },
+            view_dimension: TextureViewDimension::Cube,
+            multisampled: false,
+        };
         let comparison = BindingType::Sampler(SamplerBindingType::Comparison);
         let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("Lot lighting layout"),
@@ -785,15 +803,7 @@ impl LightingBindings {
                 entry(2, ShaderStages::FRAGMENT, comparison),
                 entry(4, ShaderStages::FRAGMENT, depth(TextureViewDimension::D2)),
                 entry(5, ShaderStages::FRAGMENT, comparison),
-                entry(
-                    6,
-                    ShaderStages::FRAGMENT,
-                    BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::Cube,
-                        multisampled: false,
-                    },
-                ),
+                entry(6, ShaderStages::FRAGMENT, cube),
                 entry(
                     7,
                     ShaderStages::FRAGMENT,
@@ -808,6 +818,7 @@ impl LightingBindings {
                         min_binding_size: BufferSize::new(std::mem::size_of::<ObjectLamp>() as u64),
                     },
                 ),
+                entry(9, ShaderStages::FRAGMENT, cube),
             ],
         });
         let atlas = atlas.create_view(&TextureViewDescriptor {
@@ -873,7 +884,7 @@ impl LightingBindings {
         device: &Device,
         uniform: &Buffer,
         terrain: &TextureView,
-        diffuse: Option<&TextureView>,
+        [diffuse, specular]: [Option<&TextureView>; 2],
     ) -> BindGroup {
         let entry = |binding, resource| BindGroupEntry { binding, resource };
         device.create_bind_group(&BindGroupDescriptor {
@@ -891,6 +902,10 @@ impl LightingBindings {
                 ),
                 entry(7, BindingResource::Sampler(&self.diffuse_sampler)),
                 entry(8, self.object_lamps.as_entire_binding()),
+                entry(
+                    9,
+                    BindingResource::TextureView(specular.unwrap_or(&self.black_diffuse)),
+                ),
             ],
         })
     }

@@ -23,6 +23,11 @@ const PHONG_SHADER: u32 = 0xb910_5a6d;
 const ALPHA_TEST_FROM: f32 = 1. / 255.;
 /// Factor that a surface shader applies to its diffuse map.
 const DIFFUSE: u32 = 0x637d_aa05;
+const SPECULAR: u32 = 0x2ce1_1842;
+const SPECULAR_MAP: u32 = 0xad52_8a60;
+const SHININESS: u32 = 0xf755_f7ff;
+const FRESNEL_OFFSET: u32 = 0xfb66_a8cb;
+const SPEC_STYLE: u32 = 0x9554_d40f;
 /// Exponent of the cosine between a glow and the view.
 const CONTOUR_SMOOTHING: u32 = 0x1e27_dccd;
 /// Distance in metres up to which a glow keeps its strength.
@@ -363,6 +368,10 @@ impl Material {
         let mut emissive = [1.; 2];
         let mut emission_uv = None;
         let mut has_map = false;
+        let mut specular_map = None;
+        let mut specular = [f32::NAN; 3];
+        // Shininess, FresnelOffset and SpecStyle.
+        let mut gloss = [f32::NAN; 3];
         for parameter in parameters(header.remaining())? {
             let Parameter {
                 hash: parameter,
@@ -378,6 +387,9 @@ impl Material {
                 };
                 if let Some(texture) = texture.filter(|key| key.type_id != 0) {
                     has_map |= parameter == DIFFUSE_MAP;
+                    if parameter == SPECULAR_MAP {
+                        specular_map.get_or_insert(texture);
+                    }
                     if glows && parameter == EMISSION_MAP {
                         emission_map.get_or_insert(texture);
                     }
@@ -418,6 +430,10 @@ impl Material {
                     ALPHA_MASK_THRESHOLD if factors && words == 1 => {
                         read_components(&mut value, std::slice::from_mut(&mut threshold))?;
                     }
+                    SPECULAR if words >= 3 => read_components(&mut value, &mut specular)?,
+                    SHININESS if words == 1 => read_components(&mut value, &mut gloss[..1])?,
+                    FRESNEL_OFFSET if words == 1 => read_components(&mut value, &mut gloss[1..2])?,
+                    SPEC_STYLE if words == 1 => read_components(&mut value, &mut gloss[2..])?,
                     ROOM_LIGHT_SCALE if words >= 3 => {
                         if let Some(room) = surface.room.as_mut() {
                             read_components(&mut value, &mut room.strength)?;
@@ -490,6 +506,22 @@ impl Material {
                     true => f32::MAX,
                     false => 0.,
                 },
+                // What the game takes for a missing parameter is not known.
+                shine: specular_map
+                    .filter(|_| shader == PHONG_SHADER && specular.iter().any(|share| *share > 0.))
+                    .filter(|_| {
+                        specular
+                            .iter()
+                            .chain(&gloss)
+                            .all(|v| v.is_finite() && *v >= 0.)
+                    })
+                    .map(|map| super::Shine {
+                        map,
+                        color: specular,
+                        power: gloss[0],
+                        offset: gloss[1],
+                        level: gloss[2],
+                    }),
             });
         }
         surface.emission = emission_map
