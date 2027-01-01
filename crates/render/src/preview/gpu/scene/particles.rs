@@ -6,8 +6,10 @@ use glam::{Mat4, Vec3};
 use std::{collections::BTreeMap, ops::Range};
 use wgpu::{util::DeviceExt, *};
 
+pub(super) mod fluid;
 pub(super) mod models;
 mod mosaic;
+pub use fluid::ParticleFluid;
 pub use models::{ParticleModel, ParticleModelDraw};
 
 type TextureKey = (u32, u32, u64);
@@ -31,6 +33,8 @@ pub enum ParticleBlend {
     Clipped(f32),
     /// Unblended where the alpha exceeds one half, nothing elsewhere. Writes depth.
     Cutout,
+    /// Shows the scene behind it, bent and tinted. Replaces the picture.
+    Fluid(ParticleFluid),
 }
 
 /// One live Swarm sprite in the coordinate frame of the lot camera.
@@ -107,7 +111,12 @@ struct Vertex {
 
 impl ParticleSprite {
     /// Corners in clip space, or in lot space without a matrix.
-    fn vertices(&self, matrix: Option<Mat4>, camera: &ParticleVelocityBasis) -> [Vertex; 6] {
+    fn vertices(
+        &self,
+        matrix: Option<Mat4>,
+        camera: &ParticleVelocityBasis,
+        eye: Vec3,
+    ) -> [Vertex; 6] {
         let [u0, v0, u1, v1] = self.uv;
         let light = match (self.blend, self.light) {
             // The clipped program always lights and reads its opacity here.
@@ -142,6 +151,11 @@ impl ParticleSprite {
             if facing {
                 (clip.z, clip.w) = (center.z, center.w);
             }
+            let light = match self.blend {
+                // The refractive program has no light to multiply. It needs the view.
+                ParticleBlend::Fluid(_) => (eye - Vec3::from_array(position)).extend(0.).into(),
+                _ => light,
+            };
             Vertex {
                 clip: clip.to_array(),
                 uv: uv[i],
@@ -162,6 +176,7 @@ struct DepthVariants {
 /// Prepared GPU draws for the particle layer of the main color pass.
 pub struct ParticlePass {
     mosaic: mosaic::Pass,
+    fluids: fluid::Materials,
     models: models::Models,
     alpha: DepthVariants,
     additive: DepthVariants,
@@ -304,6 +319,7 @@ impl ParticlePass {
         });
         Self {
             mosaic: mosaic::Pass::default(),
+            fluids: fluid::Materials::default(),
             models: models::Models::default(),
             alpha: depth_variants("Swarm alpha particles", over),
             additive: depth_variants(
@@ -352,6 +368,7 @@ impl ParticlePass {
     ) -> Result<()> {
         self.batches.clear();
         self.masks.clear();
+        self.fluids.begin(images);
         self.images.retain(|key, _| images.contains_key(key));
         // The game decodes sprite images from sRGB and applies the presentation
         // curve to the finished frame. Without that curve the target holds
@@ -370,6 +387,7 @@ impl ParticlePass {
             velocity: [0.; 3],
             stretch: 0.,
         };
+        let eye = Vec3::from(camera.eye());
         let mut vertices = Vec::new();
         for (sprite, owner) in sprites
             .iter()
@@ -386,7 +404,25 @@ impl ParticlePass {
                     .all(|&n| n > 0 && n <= device.limits().max_texture_dimension_2d),
                 "particle image exceeds device dimensions"
             );
-            if let std::collections::btree_map::Entry::Vacant(slot) = self.images.entry(sprite.key)
+            // The pick shader needs the lot-space position for ray intersection.
+            let transform = owner.is_none().then_some(matrix);
+            let corners = sprite.vertices(transform, &camera_basis, eye);
+            if let (ParticleBlend::Fluid(fluid), None) = (&sprite.blend, owner) {
+                // A sprite nobody sees must not cost a copy of the scene.
+                if fluid::out_of_view(&corners) {
+                    continue;
+                }
+                let normal = images
+                    .get(&fluid.normal)
+                    .context("particle normal map is missing")?;
+                self.fluids.load(
+                    (device, queue),
+                    &self.sampler,
+                    (sprite.key, image),
+                    (fluid.normal, normal),
+                );
+            } else if let std::collections::btree_map::Entry::Vacant(slot) =
+                self.images.entry(sprite.key)
             {
                 let texture = crate::gpu_texture::upload_levels(device, queue, image, linear, &[]);
                 let view = texture.create_view(&Default::default());
@@ -406,9 +442,7 @@ impl ParticlePass {
                 }));
             }
             let first = u32::try_from(vertices.len())?;
-            // The pick shader needs the lot-space position for ray intersection.
-            let transform = owner.is_none().then_some(matrix);
-            vertices.extend(sprite.vertices(transform, &camera_basis));
+            vertices.extend(corners);
             let end = u32::try_from(vertices.len())?;
             if let Some(owner) = owner {
                 append_batch(
@@ -426,6 +460,17 @@ impl ParticlePass {
                 );
             }
         }
+        if vertices.is_empty() {
+            return Ok(());
+        }
+        let fluids = self
+            .batches
+            .iter()
+            .filter_map(|(_, (blend, _), _)| match blend {
+                ParticleBlend::Fluid(fluid) => Some(fluid),
+                _ => None,
+            });
+        self.fluids.finish(device, queue, fluids);
         let bytes = bytemuck::cast_slice(&vertices);
         if self
             .vertices
@@ -467,15 +512,25 @@ impl ParticlePass {
         Ok(())
     }
 
-    pub(super) fn draw(&self, pass: &mut RenderPass<'_>) {
+    /// Whether a sprite in view needs a copy of the scene behind it.
+    pub(super) fn refracts(&self) -> bool {
+        !self.fluids.is_empty()
+    }
+
+    pub(super) fn draw(
+        &self,
+        pass: &mut RenderPass<'_>,
+        fluid: Option<&fluid::View<'_>>,
+    ) -> Result<()> {
         if self.batches.is_empty() {
-            return;
+            return Ok(());
         }
         pass.push_debug_group("Swarm particles");
         pass.set_vertex_buffer(
             0,
             self.vertices.as_ref().expect("prepared vertices").slice(..),
         );
+        let mut row = 0;
         for (key, (blend, _), range) in &self.batches {
             pass.set_pipeline(match blend {
                 ParticleBlend::Alpha => &self.alpha.visible,
@@ -487,11 +542,19 @@ impl ParticlePass {
                 ParticleBlend::Subtractive => &self.subtractive,
                 ParticleBlend::Clipped(_) => &self.clipped,
                 ParticleBlend::Cutout => &self.cutout,
+                ParticleBlend::Fluid(material) => {
+                    let view = fluid.context("missing scene behind a sprite")?;
+                    view.bind(pass, &self.fluids, (*key, material.normal))?;
+                    pass.draw(range.clone(), row..row + 1);
+                    row += 1;
+                    continue;
+                }
             });
             pass.set_bind_group(0, &self.images[key], &[]);
             pass.draw(range.clone(), 0..1);
         }
         pass.pop_debug_group();
+        Ok(())
     }
 }
 
@@ -552,7 +615,7 @@ mod tests {
             blend: ParticleBlend::Alpha,
             ribbon: Some(ribbon),
         };
-        let vertices = sprite.vertices(None, &camera);
+        let vertices = sprite.vertices(None, &camera, Vec3::ZERO);
         for (v, index) in vertices.iter().zip([0, 1, 2, 2, 1, 3]) {
             assert_eq!(v.clip[..3], ribbon[index].0);
             assert_eq!(v.color, ribbon[index].1);
@@ -583,7 +646,7 @@ mod tests {
             ribbon: None,
         };
         let mut corners = sprite
-            .vertices(None, &camera)
+            .vertices(None, &camera, Vec3::ZERO)
             .map(|v| v.clip.map(|n| n.round() as i32))
             .to_vec();
         corners.sort_unstable();
@@ -595,7 +658,7 @@ mod tests {
         // The drawn sprite has the one depth of its centre.
         let matrix = Mat4::from_cols_array_2d(&view.matrix);
         let center = matrix * Vec3::from_array(sprite.position).extend(1.);
-        for v in sprite.vertices(Some(matrix), &camera) {
+        for v in sprite.vertices(Some(matrix), &camera, Vec3::ZERO) {
             assert_eq!(v.clip[2..], [center.z, center.w]);
         }
         Ok(())

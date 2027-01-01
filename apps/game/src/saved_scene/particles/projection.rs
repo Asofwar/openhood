@@ -6,8 +6,10 @@ use std::{
 
 use anyhow::{ensure, Result};
 use glam::Vec3;
-use oh_render::preview::{CameraView, ParticleBlend, ParticleVelocityBasis, SceneLight};
-use oh_scriptcore::particle_frame::{ParticlePacketV1, ParticlePacketV2};
+use oh_render::preview::{
+    CameraView, ParticleBlend, ParticleFluid, ParticleVelocityBasis, SceneLight,
+};
+use oh_scriptcore::particle_frame::{ParticleFluidV1, ParticlePacketV1, ParticlePacketV2};
 use oh_ui::lot_data::viewer::OpenLot;
 
 pub(super) struct Projection<'a> {
@@ -15,7 +17,12 @@ pub(super) struct Projection<'a> {
     pub forward: Vec3,
     pub local_vector: &'a dyn Fn(Vec3) -> Vec3,
     pub light_at: &'a dyn Fn([f32; 3], u64) -> Option<[f32; 3]>,
+    /// The direction toward the light that glints on a refractive sprite and
+    /// its color, black while the light of the place is not known.
+    pub glint_at: &'a dyn Fn([f32; 3], u64) -> Glint,
 }
+
+pub(super) type Glint = ([f32; 3], [f32; 3]);
 
 pub(super) struct Draw {
     pub blend: ParticleBlend,
@@ -45,6 +52,33 @@ fn blend(p: &ParticlePacketV1) -> Option<ParticleBlend> {
     })
 }
 
+/// A sprite of a refractive material. The light is filled in later.
+fn fluid(p: &ParticlePacketV1, material: &ParticleFluidV1) -> Option<ParticleFluid> {
+    let m = material;
+    let numbers = [
+        m.alpha_cutoff,
+        m.clip_alpha_opacity,
+        m.refraction_distortion_scale,
+        m.specular_scale,
+        m.edge_darkening,
+        m.multiply_value,
+        m.additive_value,
+    ];
+    (p.mode == 0xd0 && p.mode_word == 0 && numbers.iter().all(|n| n.is_finite())).then_some(
+        ParticleFluid {
+            normal: (oh_formats::types::DDS, 0, m.normal_instance),
+            alpha_cutoff: m.alpha_cutoff,
+            opacity: m.clip_alpha_opacity,
+            distortion: m.refraction_distortion_scale,
+            highlight: m.specular_scale,
+            edge_darkening: m.edge_darkening,
+            multiply: m.multiply_value,
+            add: m.additive_value,
+            light: ([0.; 3], [0.; 3]),
+        },
+    )
+}
+
 /// The authored name of a draw mode that is not drawn.
 fn mode_name(mode: u8) -> &'static str {
     match mode & 0x3f {
@@ -69,10 +103,12 @@ impl Projection<'_> {
         &self,
         p: &ParticlePacketV1,
         v2: Option<&ParticlePacketV2>,
+        material: Option<&ParticleFluidV1>,
         position: [f32; 3],
         parent: u64,
     ) -> Result<Option<Draw>> {
-        let Some(blend) = blend(p) else {
+        let fluid = material.and_then(|material| fluid(p, material));
+        let Some(mut blend) = blend(p).or(fluid.map(ParticleBlend::Fluid)) else {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if first_time(&SEEN, p.mode) {
                 let _ = writeln!(
@@ -108,6 +144,8 @@ impl Projection<'_> {
         };
         // PickParticle samples the texture alpha without applying a light rig.
         let light = match p.flags {
+            // Its shader has a glint of the light instead.
+            0 if fluid.is_some() => None,
             0x80 | 0x81 => None,
             1 | 0x21 => None,
             0 => match (self.light_at)(position, parent) {
@@ -116,6 +154,9 @@ impl Projection<'_> {
             },
             _ => return Ok(None),
         };
+        if let ParticleBlend::Fluid(fluid) = &mut blend {
+            fluid.light = (self.glint_at)(position, parent);
+        }
         ensure!(v.velocity_stretch.is_finite(), "invalid particle stretch");
         let vector = |value| (self.local_vector)(Vec3::from_array(value));
         let axes = match v.align_mode {
@@ -170,6 +211,29 @@ pub(super) fn attached_light(
             (Some(rgb.to_array()), "interior")
         }
         Err(state) => (None, state),
+    }
+}
+
+/// The one light that glints on a refractive sprite: the sun, or the light of
+/// the room its parent stands in.
+pub(super) fn glint(
+    lot: &OpenLot,
+    (position, parent): ([f32; 3], u64),
+    actor: Option<(u32, [f32; 3])>,
+    sun: Glint,
+) -> Glint {
+    let dark = ([0.; 3], [0.; 3]);
+    if parent == 0 {
+        return if lot.outside_all_rooms(position) {
+            sun
+        } else {
+            dark
+        };
+    }
+    match lot.effect_room_light(parent, actor) {
+        Ok(None) => sun,
+        Ok(Some(rig)) => (rig.direction, rig.direct),
+        Err(_) => dark,
     }
 }
 

@@ -22,8 +22,8 @@ use oh_render::preview::{CameraView, RenderTarget};
 use oh_scriptcore::{
     lot_focus::{LiveViewV1, ShownLevel, WallMode},
     saved_camera::{
-        CameraBoundsV2, GetCameraBoundsV2, ManualCameraView, ScreenCameraPlanes, SetManualCameraV2,
-        WalkCameraV1, GET_CAMERA_BOUNDS_SYMBOL_V2, SET_MANUAL_CAMERA_SYMBOL_V2,
+        CameraBoundsV3, CameraRaise, GetCameraBoundsV3, ManualCameraView, ScreenCameraPlanes,
+        SetManualCameraV3, WalkCameraV1, GET_CAMERA_BOUNDS_SYMBOL_V3, SET_MANUAL_CAMERA_SYMBOL_V3,
         WALK_CAMERA_SYMBOL_V1,
     },
 };
@@ -123,8 +123,8 @@ impl Surface {
 
 /// Only the interactive window may replace the current controller view.
 pub(super) struct ManualCamera {
-    setter: SetManualCameraV2,
-    bounds: GetCameraBoundsV2,
+    setter: SetManualCameraV3,
+    bounds: GetCameraBoundsV3,
     walk: WalkCameraV1,
     last: Option<ManualCameraView>,
     // Keep the setter mapped until the window has released its last view.
@@ -134,10 +134,10 @@ pub(super) struct ManualCamera {
 impl ManualCamera {
     pub(super) fn load(library: Arc<libloading::Library>) -> Result<Self> {
         // SAFETY: the versioned setter's ABI is shared with ScriptCore.
-        let setter = *unsafe { library.get::<SetManualCameraV2>(SET_MANUAL_CAMERA_SYMBOL_V2) }
+        let setter = *unsafe { library.get::<SetManualCameraV3>(SET_MANUAL_CAMERA_SYMBOL_V3) }
             .context("find the live screen camera setter")?;
         // SAFETY: as above.
-        let bounds = *unsafe { library.get::<GetCameraBoundsV2>(GET_CAMERA_BOUNDS_SYMBOL_V2) }
+        let bounds = *unsafe { library.get::<GetCameraBoundsV3>(GET_CAMERA_BOUNDS_SYMBOL_V3) }
             .context("find the bounds of the camera")?;
         // SAFETY: as above.
         let walk = *unsafe { library.get::<WalkCameraV1>(WALK_CAMERA_SYMBOL_V1) }
@@ -205,9 +205,13 @@ pub(super) struct Viewport {
     pub(super) followed: Option<u64>,
     pub(super) free_camera: bool,
     /// The bounds of the camera at the last frame of the simulation.
-    bounds: CameraBoundsV2,
+    bounds: CameraBoundsV3,
     /// How far the ground raised the last view above `camera`.
     lift: f32,
+    /// How far a shown roof did. A walk does not take this height along.
+    roof: CameraRaise,
+    /// When `roof` last went on.
+    stepped: Option<std::time::Instant>,
     manual: Option<ManualCamera>,
     /// The player asked for the played Sim. The next step tells the scripts.
     find_sim: bool,
@@ -406,7 +410,9 @@ impl Viewport {
             ));
         }
         let frame = frame.map(|frame| frame.optics);
-        let pose = frame.map(|frame| frame.pose);
+        // The camera of the window starts below the height for a roof, which it
+        // adds itself, so that the height ends together with the roof.
+        let pose = scene.map(|scene| rest_pose(&scene));
         let local = |point| {
             lot.particle_position(point, false)
                 .map(Vec3::from_array)
@@ -449,14 +455,14 @@ impl Viewport {
             }
         });
         let (view, cut) = view;
-        let camera = match (pose, self.free_camera) {
+        let camera = match (frame, self.free_camera) {
             // Preserve the game's complete view, including near-vertical poses
             // outside the range of the interactive free camera.
-            (Some(pose), false) => lot.view_from_world_lens(
-                pose.eye,
-                pose.target,
+            (Some(shown), false) => lot.view_from_world_lens(
+                shown.pose.eye,
+                shown.pose.target,
                 target.size,
-                frame.and_then(|f| f.lens()),
+                shown.lens(),
             )?,
             _ => self
                 .camera
@@ -465,20 +471,32 @@ impl Viewport {
         };
         let world = lot.camera_world_pose(&camera);
         if let Some((manual, (eye, target))) = self.manual.as_ref().filter(|_| publish).zip(world) {
-            let mut bounds = CameraBoundsV2::default();
+            let mut bounds = CameraBoundsV3::default();
             let pose = SavedCameraView { eye, target };
             if (manual.bounds)(Some(&pose), Some(&mut bounds)) == 1 {
                 self.bounds = bounds;
             }
         }
-        self.lift = world
-            .filter(|_| self.free_camera || pose.is_none())
-            .map_or(0., |(eye, _)| (self.bounds.lowest - eye[1]).max(0.));
-        let camera = match self.camera.filter(|_| self.lift > 0.) {
+        let own = world.filter(|_| self.free_camera || pose.is_none());
+        self.lift = own.map_or(0., |(eye, _)| (self.bounds.lowest - eye[1]).max(0.));
+        if publish {
+            let last = self.stepped.replace(std::time::Instant::now());
+            if own.is_some() {
+                let seconds = last.map_or(0., |last| last.elapsed().as_secs_f32());
+                self.roof = self
+                    .roof
+                    .toward(self.bounds.roof, self.bounds.spring, seconds);
+            }
+        }
+        if let Some(scene) = scene.filter(|_| own.is_none()) {
+            self.roof = scene.raised;
+        }
+        let up = own.map_or(0., |_| self.lift.max(self.roof.height));
+        let camera = match self.camera.filter(|_| up > 0.) {
             // As in the game, the target goes up with the eye. The next turn
             // of the wheel still starts from the place below.
             Some(mut raised) => {
-                raised.eye.y += self.lift;
+                raised.eye.y += up;
                 raised.view(target.size)?
             }
             None => camera,
@@ -508,6 +526,7 @@ impl Viewport {
                             .camera_world_planes(&camera)
                             .context("cannot place the manual frustum in the saved world")?,
                     },
+                    raised: above_ground(self.roof, self.lift),
                 })
             } else {
                 None
@@ -578,7 +597,9 @@ impl Viewport {
             if lot_camera_input(ui, response, camera) {
                 // A walk goes on from where the player sees the camera, and
                 // away from a Sim that the scripts follow.
-                camera.eye.y += std::mem::take(&mut self.lift);
+                let ground = std::mem::take(&mut self.lift);
+                camera.eye.y += ground;
+                self.roof = above_ground(self.roof, ground);
                 if let Some(manual) = &self.manual {
                     (manual.walk)();
                 }
@@ -664,6 +685,22 @@ fn game_view(
             (BuildingView::WallsDown(level_id(level)?), false)
         }
     })
+}
+
+/// The pose of the scripts without the height that a shown roof added.
+fn rest_pose(scene: &SavedCameraScene) -> SavedCameraView {
+    let mut pose = scene.view.optics.pose;
+    pose.eye[1] -= scene.raised.height;
+    pose.target[1] -= scene.raised.height;
+    pose
+}
+
+/// What a roof adds to a view that the ground has raised already.
+fn above_ground(roof: CameraRaise, ground: f32) -> CameraRaise {
+    CameraRaise {
+        height: (roof.height - ground).max(0.),
+        ..roof
+    }
 }
 
 /// Whether the camera of the scripts only moved, without a turn or a zoom.
@@ -2212,7 +2249,7 @@ pub(super) mod tests {
         static PUBLISHED: Mutex<Vec<Option<ManualCameraView>>> = Mutex::new(Vec::new());
         extern "system" fn no_bounds(
             _: Option<&SavedCameraView>,
-            _: Option<&mut CameraBoundsV2>,
+            _: Option<&mut CameraBoundsV3>,
         ) -> i32 {
             0
         }
@@ -2251,6 +2288,7 @@ pub(super) mod tests {
             frustum: ScreenCameraPlanes {
                 planes: view.world_planes([0.; 3], 0.).unwrap(),
             },
+            raised: CameraRaise::default(),
         };
         let mut further = frame;
         further.pose.target[2] -= 10.;
@@ -3460,7 +3498,7 @@ pub(super) mod tests {
         }
         extern "system" fn bounds(
             _: Option<&SavedCameraView>,
-            _: Option<&mut CameraBoundsV2>,
+            _: Option<&mut CameraBoundsV3>,
         ) -> i32 {
             0
         }
@@ -3488,6 +3526,106 @@ pub(super) mod tests {
             command(&mut viewport, key);
             assert_eq!(WALKS.get(), walks, "{key:?}");
         }
+    }
+
+    #[test]
+    fn a_walk_takes_the_height_of_the_ground_along_but_not_the_one_of_a_roof() {
+        let roof = CameraRaise {
+            height: 12.,
+            speed: 1.,
+        };
+        let mut viewport = Viewport {
+            camera: Some(LotCamera::facing(Vec3::Z, Vec3::ZERO)),
+            roof,
+            lift: 2.,
+            ..Default::default()
+        };
+        command(&mut viewport, egui::Key::W);
+        assert!(viewport.free_camera);
+        let eye = viewport.camera.unwrap().eye;
+        assert!((eye.y - 2.).abs() < 1e-3, "{eye}");
+        assert_eq!((viewport.roof.height, viewport.lift), (10., 0.));
+
+        let mut scene = SavedCameraScene::default();
+        scene.view.optics.pose = SavedCameraView {
+            eye: [8., 22., 12.],
+            target: [0., 12., 0.],
+        };
+        scene.raised = roof;
+        let rest = rest_pose(&scene);
+        assert_eq!((rest.eye, rest.target), ([8., 10., 12.], [0.; 3]));
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, uses only a synthetic lot"]
+    fn the_window_camera_comes_down_when_the_roof_below_it_is_hidden() -> Result<()> {
+        thread_local!(static ROOF: std::cell::Cell<f32> = const { std::cell::Cell::new(12.) });
+        extern "system" fn bounds(
+            _: Option<&SavedCameraView>,
+            out: Option<&mut CameraBoundsV3>,
+        ) -> i32 {
+            *out.unwrap() = CameraBoundsV3 {
+                roof: ROOF.get(),
+                ..Default::default()
+            };
+            1
+        }
+        unsafe extern "C" fn accept(_: *const ManualCameraView) -> i32 {
+            1
+        }
+        extern "system" fn walk() {}
+        let renderer = SavedSceneRenderer::open()?;
+        let mut lot = open_courtyard(
+            demo::courtyard(),
+            (&renderer.device, &renderer.queue),
+            &renderer.preview,
+        )?;
+        lot.place_in_world([0.; 3]);
+        let mut viewport = Viewport {
+            image: Some((
+                RenderTarget::new(&renderer.device, [320, 180]),
+                egui::TextureId::default(),
+            )),
+            manual: Some(ManualCamera {
+                setter: accept,
+                bounds,
+                walk,
+                last: None,
+                _library: None,
+            }),
+            ..Default::default()
+        };
+        let mut scene = SavedCameraScene::default();
+        scene.view.optics.pose = SavedCameraView {
+            eye: [8., 22., 12.],
+            target: [0., 12., 0.],
+        };
+        scene.raised.height = 12.;
+        let eye = |view: CameraView| Vec3::from_array(view.eye());
+        let shown = eye(viewport.prepare(&lot, Some(scene), None, true)?.1);
+        // The player takes the camera, and nothing jumps.
+        viewport.free_camera = true;
+        let taken = eye(viewport.prepare(&lot, Some(scene), None, true)?.1);
+        assert!(taken.distance(shown) < 1e-3, "{taken} {shown}");
+        let raised = viewport.manual.as_ref().unwrap().last.unwrap().raised;
+        assert_eq!(raised.height, 12.);
+        // A houseboat takes the camera along, and the height is not added again.
+        for point in [
+            &mut scene.view.optics.pose.eye,
+            &mut scene.view.optics.pose.target,
+        ] {
+            point[0] += 3.;
+        }
+        let moved = eye(viewport.prepare(&lot, Some(scene), None, true)?.1);
+        let along = moved - taken;
+        assert!(along.distance(Vec3::X * 3.) < 1e-3, "{moved} {taken}");
+        ROOF.set(0.);
+        while viewport.roof.height > 0. {
+            viewport.prepare(&lot, Some(scene), None, true)?;
+        }
+        let low = eye(viewport.prepare(&lot, Some(scene), None, true)?.1);
+        assert!(low.distance(Vec3::new(11., 10., 12.)) < 1e-3, "{low}");
+        Ok(())
     }
 
     #[test]
@@ -3561,9 +3699,9 @@ pub(super) mod tests {
         /// Ground that rises by half a metre a metre along X, and 0.5 m of air.
         extern "system" fn slope(
             view: Option<&SavedCameraView>,
-            out: Option<&mut CameraBoundsV2>,
+            out: Option<&mut CameraBoundsV3>,
         ) -> i32 {
-            *out.unwrap() = CameraBoundsV2 {
+            *out.unwrap() = CameraBoundsV3 {
                 pitch: [-1.4, 0., -0.1],
                 lowest: view.unwrap().eye[0] / 2. + 0.5,
                 ..Default::default()

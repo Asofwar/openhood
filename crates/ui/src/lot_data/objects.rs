@@ -171,6 +171,8 @@ fn register_decoders(
                     + std::mem::size_of_val(lod.colors.as_slice())
                     + std::mem::size_of_val(lod.fullbright_parts.as_ref())
                     + std::mem::size_of_val(lod.fullbright_states.as_slice())
+                    + std::mem::size_of_val(lod.diffuse_uses.parts.as_slice())
+                    + std::mem::size_of_val(lod.diffuse_uses.states.as_slice())
                     + std::mem::size_of_val(lod.particle_jets.as_slice())
                     + lod
                         .particle_jets
@@ -418,6 +420,7 @@ impl ObjectGroup {
         let material = self.surface.material.filter(|name| {
             lod.blend_states.iter().any(|state| state.0 == *name)
                 || lod.fullbright_states.iter().any(|state| state.0 == *name)
+                || (lod.diffuse_uses.states.iter()).any(|state| state.0 == *name)
                 || (lod.glow.iter()).any(|glow| glow.states.iter().any(|state| state.0 == *name))
         });
         let fullbright_placement = self.surface.diffuse.filter(|&key| {

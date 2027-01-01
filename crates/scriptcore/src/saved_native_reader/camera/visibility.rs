@@ -8,6 +8,7 @@ use oh_world::native_objects::NativeObjectState;
 use super::{Reader, SavedCameraView, ScreenCameraPlanes};
 use crate::{
     route_plan::Unsupported,
+    saved_camera::CameraRaise,
     saved_native_reader::{sight, y_rotation},
 };
 
@@ -132,6 +133,8 @@ pub(in crate::saved_native_reader) struct Visibility {
 pub(super) struct PlayerView {
     pub(super) pose: SavedCameraView,
     pub(super) beside: Option<[f32; 3]>,
+    /// What the pose contains for a roof.
+    pub(super) raised: CameraRaise,
 }
 
 /// The map-tag controller reads the distant pair from the world's graphics profile.
@@ -171,7 +174,7 @@ impl Visibility {
         &mut self,
         manual: Option<ScreenCameraPlanes>,
         pose: Option<SavedCameraView>,
-        beside: Option<[f32; 3]>,
+        (beside, raised): (Option<[f32; 3]>, CameraRaise),
     ) -> bool {
         if manual.is_some_and(|view| !valid(view)) {
             return false;
@@ -184,7 +187,11 @@ impl Visibility {
         }
         self.manual = manual;
         self.manual_pose = pose;
-        self.player = pose.map(|pose| PlayerView { pose, beside });
+        self.player = pose.map(|pose| PlayerView {
+            pose,
+            beside,
+            raised,
+        });
         true
     }
 

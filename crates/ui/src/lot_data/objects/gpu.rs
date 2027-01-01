@@ -18,6 +18,7 @@ use super::{
     BatchKey, ObjectFrame, ObjectInstance, TextureFrame, Upload,
 };
 use crate::viewer_data::ColorLod;
+use oh_formats::rcol::DiffuseUse;
 use oh_render::preview::{Influence, SceneSurface, Skinning, SkinningPipeline, Vertex};
 
 /// Counters for one draw and the cache's resident resource payload.
@@ -646,7 +647,12 @@ impl LotObjectGpu {
                     let overlay = key.overlays.get(part).copied().flatten();
                     let overlay = overlay.filter(|image| !image.linear);
                     image.map(|base| {
-                        *indices.entry((base, overlay)).or_insert_with(|| {
+                        let diffuse = lod.diffuse_uses.part(part, key.material);
+                        let bits = diffuse.map(|diffuse| {
+                            let [r, g, b] = diffuse.color;
+                            [r, g, b, diffuse.cutoff].map(f32::to_bits)
+                        });
+                        *indices.entry((base, overlay, bits)).or_insert_with(|| {
                             let style = if key.video == Some(base.key) {
                                 SceneSurface::Screen
                             } else if let Some((_, ice, bits)) =
@@ -656,6 +662,8 @@ impl LotObjectGpu {
                                     ice,
                                     parameters: bits.map(f32::from_bits),
                                 }
+                            } else if let Some(DiffuseUse { color, cutoff }) = diffuse {
+                                SceneSurface::Material { color, cutoff }
                             } else {
                                 SceneSurface::Object
                             };

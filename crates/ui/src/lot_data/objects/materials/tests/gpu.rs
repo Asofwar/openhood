@@ -226,6 +226,43 @@ fn a_material_state_lights_the_windows_of_the_instance_that_selected_it() -> Res
 
 #[test]
 #[ignore = "requires a GPU adapter without a window"]
+fn a_material_state_colours_the_instance_that_selected_it() -> Result<()> {
+    use oh_formats::rcol::DiffuseUse;
+    let wilted = |lod: &mut crate::viewer_data::ColorLod| {
+        let diffuse = DiffuseUse {
+            color: [0.5; 3],
+            cutoff: 0.,
+        };
+        lod.diffuse_uses.states = vec![(STATE, 0, Some(diffuse))];
+    };
+    let mut view = View::new()?;
+    let mut draw = |pair: &mut Pair, rows: &[(u64, u32)]| {
+        pair.objects.set_material_states(rows);
+        let frame = pair.frame(0, &[])?;
+        view.draw_scene(&frame, &pair.near)
+    };
+    let mut pair = Pair::with(wilted)?;
+    let fresh = draw(&mut pair, &[])?;
+    let dark = draw(&mut pair, &[(FIRST, STATE)])?;
+    assert!(fresh == draw(&mut pair, &[])?);
+    let mut sides = [0; 2];
+    let pixels = fresh.as_chunks::<4>().0.iter().zip(dark.as_chunks::<4>().0);
+    for (index, (a, b)) in pixels.enumerate() {
+        assert!(a.iter().zip(b).all(|(a, b)| a >= b), "{a:?} {b:?}");
+        sides[(index % 128) / 64] += u32::from(a != b);
+    }
+    assert_ne!(sides[0] == 0, sides[1] == 0, "changed pixels: {sides:?}");
+    // The pipeline of lit windows has the same colour.
+    let mut house = Pair::with(move |lod| {
+        light_first_part(lod, Some(0.), 0.);
+        wilted(lod);
+    })?;
+    assert!(dark == draw(&mut house, &[(FIRST, STATE)])?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter without a window"]
 fn a_lit_window_that_looks_up_glows() -> Result<()> {
     let mut pair = Pair::with(|lod| {
         light_first_part(lod, None, 1.);
@@ -246,6 +283,18 @@ fn a_lit_window_that_looks_up_glows() -> Result<()> {
 #[test]
 #[ignore = "requires the installed game and a GPU"]
 fn the_windows_of_an_installed_building_light_up_in_the_evening() -> Result<()> {
+    lights_up(0x5800_0001, 0x587a_ae02)
+}
+
+/// The lit rooms of the city hall lie behind panes of glass. Without them
+/// about 50 pixels change.
+#[test]
+#[ignore = "requires the installed game and a GPU"]
+fn the_rooms_of_the_installed_city_hall_show_through_its_windows() -> Result<()> {
+    lights_up(1, 0x005f_a318)
+}
+
+fn lights_up(group: u32, instance: u64) -> Result<()> {
     use crate::lot_data::objects::open_assets;
     use crate::viewer_data::{load_geometry, TextureOptions};
     use oh_assets::catalog::Catalog;
@@ -256,8 +305,8 @@ fn the_windows_of_an_installed_building_light_up_in_the_evening() -> Result<()> 
     let vfs = Vfs::new(install.sources().to_vec())?;
     let model = Tgi {
         type_id: types::MODL,
-        group: 0x5800_0001,
-        instance: 0x587a_ae02,
+        group,
+        instance,
     };
     let (_, _, levels) = load_geometry(&vfs, &Catalog::new(&vfs, 0)?, model)?;
     let options = TextureOptions {

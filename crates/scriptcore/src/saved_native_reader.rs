@@ -333,6 +333,11 @@ pub(crate) struct Reader {
     camera_transition: camera::transition::Transition,
     #[cfg(native_stubs)]
     camera_travel: Option<camera::travel::Travel>,
+    /// The height that a shown roof has added to the camera at rest.
+    #[cfg(native_stubs)]
+    camera_raise: camera::roof::Raise,
+    #[cfg(native_stubs)]
+    camera_roofs: std::cell::RefCell<camera::roof::Cache>,
     /// How often the scripts have asked the camera for a view or a follow.
     #[cfg(native_stubs)]
     camera_requests: u32,
@@ -1012,6 +1017,10 @@ impl SavedNativeReader {
             camera_transition: camera::transition::Transition::default(),
             #[cfg(native_stubs)]
             camera_travel: None,
+            #[cfg(native_stubs)]
+            camera_raise: Default::default(),
+            #[cfg(native_stubs)]
+            camera_roofs: Default::default(),
             #[cfg(native_stubs)]
             camera_requests: 0,
             #[cfg(native_stubs)]

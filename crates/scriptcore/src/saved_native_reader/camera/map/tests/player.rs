@@ -14,9 +14,10 @@ fn show(eye: [f32; 3], target: [f32; 3]) {
             planes: [[0., 0., -1., 0.]; 6],
         },
         pose: SavedCameraView { eye, target },
+        raised: Default::default(),
     };
     // SAFETY: the setter borrows the view for this call only.
-    let status = unsafe { camera::openhood_set_manual_camera_v2(&view) };
+    let status = unsafe { camera::openhood_set_manual_camera_v3(&view) };
     assert_eq!(status, 1);
 }
 
@@ -218,8 +219,8 @@ fn reach() -> [f32; 2] {
 }
 
 fn reach_from(view: SavedCameraView) -> [f32; 2] {
-    let mut bounds = crate::saved_camera::CameraBoundsV2::default();
-    let status = crate::saved_native_reader::ambience::openhood_camera_bounds_v2(
+    let mut bounds = crate::saved_camera::CameraBoundsV3::default();
+    let status = crate::saved_native_reader::ambience::openhood_camera_bounds_v3(
         Some(&view),
         Some(&mut bounds),
     );
@@ -419,7 +420,7 @@ fn followed() -> u64 {
     let mut scene = crate::saved_camera::SavedCameraScene::default();
     // SAFETY: the output lives through the call.
     #[allow(unsafe_code)]
-    let status = unsafe { camera::openhood_get_saved_camera_v8(&mut scene) };
+    let status = unsafe { camera::openhood_get_saved_camera_v9(&mut scene) };
     assert_eq!(status, 1);
     scene.followed
 }

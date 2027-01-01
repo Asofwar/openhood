@@ -3007,6 +3007,16 @@ impl OpenLot {
         if !self.minspec_shaders {
             return Err("shader-profile");
         }
+        self.effect_room_light(owner, actor)
+    }
+
+    /// The light of the room an effect's parent stands in, for any shader
+    /// profile. `Ok(None)` is the sun, as in [`Self::particle_object_light`].
+    pub fn effect_room_light(
+        &self,
+        owner: u64,
+        actor: Option<(u32, [f32; 3])>,
+    ) -> Result<Option<oh_world::lot_lighting::InteriorObjectLight>, &'static str> {
         // A live Sim supplies its current level and transformed model centre.
         let (level, center) = match actor {
             Some(anchor) => anchor,
@@ -3032,14 +3042,18 @@ impl OpenLot {
 
     /// V2 has no room or floor ID. Use the exterior variant only where the
     /// footprint has no interior room on any floor.
-    pub fn uses_minspec_exterior_particle_light(&self, [x, _, z]: [f32; 3]) -> bool {
-        self.minspec_shaders
-            && !self.levels.iter().any(|level| {
-                self.interior_lightmaps
-                    .rooms
-                    .floor(level.id, [x, z])
-                    .is_some()
-            })
+    pub fn uses_minspec_exterior_particle_light(&self, position: [f32; 3]) -> bool {
+        self.minspec_shaders && self.outside_all_rooms(position)
+    }
+
+    /// Whether no floor has an interior room at this place of the footprint.
+    pub fn outside_all_rooms(&self, [x, _, z]: [f32; 3]) -> bool {
+        !self.levels.iter().any(|level| {
+            self.interior_lightmaps
+                .rooms
+                .floor(level.id, [x, z])
+                .is_some()
+        })
     }
 
     /// For tests: gives the courtyard, which no world package has placed, a corner
