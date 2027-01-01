@@ -325,16 +325,25 @@ fn prepare(
         })
         .collect();
 
-    let mut normals = vec![Vec3::ZERO; positions.len()];
+    // The original reads the normal of the ground from a map by place. So the skirt, which hangs
+    // at the border of the tile and around each lot, adds nothing and takes the normal above it.
+    let place = |index: usize| {
+        let [x, _, z, _] = chunk.vertices[index];
+        [x, z]
+    };
+    let mut normals = BTreeMap::<_, Vec3>::new();
     for face in chunk.indices.as_chunks::<3>().0 {
         let [a, b, c] = face.map(usize::from);
+        let [[ax, az], [bx, bz], [cx, cz]] = [a, b, c].map(|index| place(index).map(i64::from));
+        if (bx - ax) * (cz - az) == (bz - az) * (cx - ax) {
+            continue;
+        }
         let normal = (positions[b] - positions[a]).cross(positions[c] - positions[a]);
         for index in [a, b, c] {
-            normals[index] += normal;
+            *normals.entry(place(index)).or_default() += normal;
         }
     }
 
-    // After the normals, which the skirt takes part in.
     lengthen_skirt(chunk, &mut positions);
 
     // The fourth lane leads to the surface of the sparse mesh, whose own lane is zero.
@@ -349,9 +358,11 @@ fn prepare(
             .into_iter()
             .map(|position| position.to_array())
             .collect(),
-        normals: normals
-            .into_iter()
-            .map(|normal| normal.try_normalize().unwrap_or(Vec3::Y).to_array())
+        normals: (0..chunk.vertices.len())
+            .map(|index| {
+                let normal = normals.get(&place(index)).copied().unwrap_or_default();
+                normal.try_normalize().unwrap_or(Vec3::Y).to_array()
+            })
             .collect(),
         uvs: chunk
             .vertices
@@ -391,6 +402,38 @@ mod tests {
             positions.map(|point| point.y),
             [7., 5. - LONGER_SKIRT, 7., 5.]
         );
+    }
+
+    #[test]
+    fn the_skirt_does_not_tilt_the_ground_above_it() -> Result<()> {
+        // Ground that rises by 1 m in 1 m along X, and the skirt below its edge at Z = 64.
+        let (low, high) = (0, 100);
+        let chunk = world_mesh::Chunk {
+            bounds: [[0, -200, 0], [64, 100, 64]],
+            vertices: vec![
+                [0, low, 0, 0],
+                [0, low, 64, 0],
+                [64, high, 0, 0],
+                [64, high, 64, 0],
+                [0, low - 200, 64, 0],
+                [64, high - 200, 64, 0],
+            ],
+            indices: vec![0, 1, 2, 2, 1, 3, 1, 4, 3, 3, 4, 5],
+            expanded_index_count: 0,
+            ranges: Vec::new(),
+        };
+        let frame = LotFrame {
+            origin: Vec2::ZERO,
+            axes: [Vec2::X, Vec2::Y],
+            origin_y: 0.,
+        };
+        let (mesh, _) = prepare(&chunk, [0, 0], 0.01, frame)?;
+        let slope = Vec3::new(-1., 1., 0.).normalize();
+        for (index, vertex) in mesh.vertices.iter().enumerate() {
+            let normal = Vec3::from_array(vertex.normal);
+            assert!(normal.distance(slope) < 1e-3, "vertex {index}: {normal}");
+        }
+        Ok(())
     }
 
     #[test]
