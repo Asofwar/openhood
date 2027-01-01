@@ -79,22 +79,13 @@ impl GlassWatch {
 mod tests {
     use super::*;
 
-    /// A mirror hangs in a room whose wall stands between it and the garden. It
-    /// costs a second drawing only while the camera sees its glass.
-    #[test]
-    #[ignore = "requires a local wgpu adapter"]
-    fn a_mirror_behind_a_wall_costs_no_second_drawing() -> Result<()> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
-        let check = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let preview = PreviewRenderer::new(&device, &queue);
-        let renderer = SceneRenderer::new(&device, &preview, Default::default())?;
-        let target = RenderTarget::new(&device, [96, 64]);
-        let gpu = (&device, &queue);
-        let mut lot = open_lot(demo::PRESET, &[], 0, 32 << 20, gpu, &preview)?;
-
-        // The glass looks along positive X at the solid end of the eastern wall.
+    /// The demo lot with one mirror, whose glass looks along positive X at the
+    /// solid end of the eastern wall.
+    fn lot_with_a_mirror(
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+    ) -> Result<OpenLot> {
+        let mut lot = open_lot(demo::PRESET, &[], 0, 32 << 20, gpu, preview)?;
         let mut spec = demo::courtyard();
         spec.objects.truncate(1);
         let mirror = &mut spec.objects[0];
@@ -131,6 +122,148 @@ mod tests {
         })?;
         lot.assets = assets;
         lot.objects = LotObjects::new(&spec, 32.)?;
+        // Glass without a probe is not drawn.
+        let blue = oh_render::preview::PreparedTexture {
+            size: [1; 2],
+            row_pitch: 4,
+            layout: oh_render::preview::PixelLayout::Rgba8,
+            data: vec![0, 0, 255, 255],
+        };
+        let cube = oh_render::preview::PreparedCube {
+            faces: std::array::from_fn(|_| vec![blue.clone()]),
+        };
+        let probe = preview.upload_cube(gpu.0, gpu.1, &cube)?;
+        lot.object_gpu.set_reflection_probe(probe, 24)?;
+        Ok(lot)
+    }
+
+    /// A fire burns behind the camera that looks at the glass.
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_mirror_shows_the_particles_behind_the_camera() -> Result<()> {
+        use oh_render::preview::{
+            ParticleBlend, ParticlePass, ParticleSprite, PixelLayout, PreparedTexture,
+        };
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        // `WGPU_BACKEND` chooses the driver path, as in the game.
+        descriptor.backends = wgpu::Backends::from_env().unwrap_or(descriptor.backends);
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let check = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, Default::default())?;
+        let target = RenderTarget::new(&device, [64; 2]);
+        let gpu = (&device, &queue);
+        let mut lot = lot_with_a_mirror(gpu, &preview)?;
+        let camera = CameraView::look_at([10., 1.5, 12.3], [8., 1.5, 12.3], 1., [0.1, 60.])?;
+        let options = LotFrameOptions {
+            view: BuildingView::Exterior,
+            roofs: RoofVisibility::Always,
+            light: SceneLight::default(),
+        };
+        let key = (0, 0, 1);
+        let image = PreparedTexture {
+            size: [1; 2],
+            row_pitch: 4,
+            layout: PixelLayout::Rgba8,
+            data: vec![255; 4],
+        };
+        let images = std::collections::BTreeMap::from([(key, image)]);
+        let mut particles = ParticlePass::new(&device);
+        // The middle of the picture, where the glass is.
+        let mut draw = |reflected| -> Result<(usize, [u8; 4])> {
+            let sprite = ParticleSprite {
+                reflected,
+                key,
+                batch_id: -1,
+                position: [11., 1.5, 12.3],
+                size: [1.; 2],
+                rotation: 0.,
+                velocity_basis: None,
+                uv: [0., 0., 1., 1.],
+                color: [1., 0., 1., 1.],
+                light: None,
+                blend: ParticleBlend::Alpha,
+                ribbon: None,
+            };
+            let sprites = vec![sprite];
+            particles.prepare(&device, &queue, &camera, &sprites, &images)?;
+            particles.keep_for_mirrors(sprites);
+            let (status, _) = lot.draw_with_particles(
+                gpu,
+                &preview,
+                &renderer,
+                &target,
+                &camera,
+                (&options, Some(&particles)),
+            )?;
+            Ok((status.reflections_drawn, middle_pixel(gpu, &target)?))
+        };
+        let start = Instant::now();
+        while draw(false)?.0 == 0 {
+            ensure!(
+                start.elapsed() < Duration::from_secs(10),
+                "the mirror never loaded"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (_, without) = draw(false)?;
+        let (drawn, with) = draw(true)?;
+        if let Some(error) = pollster::block_on(check.pop()) {
+            anyhow::bail!("{error}");
+        }
+        assert_eq!(drawn, 1);
+        assert!(without[1] > 20, "{without:?}");
+        assert!(with[0] > 200 && with[1] < 5 && with[2] > 200, "{with:?}");
+        Ok(())
+    }
+
+    fn middle_pixel(
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        target: &RenderTarget,
+    ) -> Result<[u8; 4]> {
+        let pixel = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut source = target.color.texture().as_image_copy();
+        (source.origin.x, source.origin.y) = (target.size[0] / 2, target.size[1] / 2);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            source,
+            wgpu::TexelCopyBufferInfo {
+                buffer: &pixel,
+                layout: Default::default(),
+            },
+            wgpu::Extent3d::default(),
+        );
+        encoder.map_buffer_on_submit(&pixel, wgpu::MapMode::Read, .., |mapped| mapped.unwrap());
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        let bytes = pixel.slice(..).get_mapped_range()?;
+        Ok(*bytes.first_chunk().context("one pixel")?)
+    }
+
+    /// A mirror hangs in a room whose wall stands between it and the garden. It
+    /// costs a second drawing only while the camera sees its glass.
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_mirror_behind_a_wall_costs_no_second_drawing() -> Result<()> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        // `WGPU_BACKEND` chooses the driver path, as in the game.
+        descriptor.backends = wgpu::Backends::from_env().unwrap_or(descriptor.backends);
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let check = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, Default::default())?;
+        let target = RenderTarget::new(&device, [96, 64]);
+        let gpu = (&device, &queue);
+        let mut lot = lot_with_a_mirror(gpu, &preview)?;
 
         let from = |x| CameraView::look_at([x, 1.6, 12.3], [8., 1.6, 12.3], 1.5, [0.1, 60.]);
         let (garden, room) = (from(20.)?, from(14.)?);
