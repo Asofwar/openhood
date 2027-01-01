@@ -58,7 +58,7 @@ fn selector(options: &[u8], change: Change) -> Option<u32> {
         Change::Genie => "OPT_GENIE",
         Change::Werewolf => "OPT_WEREWOLF",
         Change::Alien => "OPT_ALIEN",
-        Change::Ghost => return Some(value),
+        Change::Ghost | Change::Living => return Some(value),
     };
     value = value.checked_add(weight(options, option)?)?;
     Some(value)
@@ -112,6 +112,7 @@ fn parse(data: &[u8]) -> Option<Programs> {
             Change::Genie,
             Change::Werewolf,
             Change::Alien,
+            Change::Living,
         ] {
             let ghost = !matches!(kind, PortraitSurface::Skin | PortraitSurface::Eyes);
             if ghost != (change == Change::Ghost) {
@@ -211,5 +212,6 @@ mod tests {
         assert_eq!(selector(&bytes, Change::Vampire), Some(112));
         assert_eq!(selector(&bytes, Change::Alien), None);
         assert_eq!(selector(&bytes, Change::Ghost), Some(77));
+        assert_eq!(selector(&bytes, Change::Living), Some(77));
     }
 }
