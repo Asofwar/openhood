@@ -376,6 +376,8 @@ pub struct ObjectInstance {
     /// A plant that has no picture. Its mesh is never drawn and takes the clicks
     /// as long as the grown plant is there.
     pictureless: bool,
+    /// The light of a room shows no reflections.
+    in_room: bool,
     distance: f32,
 }
 
@@ -427,6 +429,13 @@ struct BatchKey {
 }
 
 impl BatchKey {
+    fn without_shines(&self) -> Self {
+        Self {
+            shines: Vec::new(),
+            ..self.clone()
+        }
+    }
+
     fn images(&self) -> impl Iterator<Item = TextureFrame> + '_ {
         let layers = self.overlays.iter().chain(&self.shines);
         self.colors.iter().chain(layers).flatten().copied()
@@ -1846,6 +1855,7 @@ impl LotObjects {
                                     clickable,
                                     picture: 0.,
                                     pictureless: true,
+                                    in_room: placement.in_room,
                                     distance,
                                 },
                             );
@@ -1917,6 +1927,7 @@ impl LotObjects {
                             clickable,
                             picture,
                             pictureless: false,
+                            in_room: placement.in_room,
                             distance,
                         },
                     );
@@ -1948,6 +1959,7 @@ impl LotObjects {
                             clickable: true,
                             picture: 1.,
                             pictureless: false,
+                            in_room: placement.in_room,
                             distance: eye.distance(placement.position),
                         },
                     );
@@ -2077,7 +2089,7 @@ impl LotObjects {
     }
 }
 
-type GroupKey = (Tgi, usize, materials::Surface, Option<u64>, bool);
+type GroupKey = (Tgi, usize, materials::Surface, Option<u64>, [bool; 2]);
 
 fn add_to_group(
     groups: &mut BTreeMap<GroupKey, ObjectGroup>,
@@ -2095,7 +2107,7 @@ fn add_to_group(
             lod,
             surface.clone(),
             clock.as_ref().map(|pose| pose.guid),
-            meteor,
+            [meteor, instance.in_room],
         ))
         .or_insert_with(|| ObjectGroup {
             clock,
@@ -2165,8 +2177,9 @@ fn resolve_colors(
     let mut refused = false;
     let mut held = Vec::new();
     let base_count = lod.colors.len() + lod.particle_jets.len();
+    let in_room = group.instances.iter().all(|instance| instance.in_room);
     let shines: Vec<_> = (0..lod.mesh.parts.len())
-        .filter(|_| assets.gpu.is_some_and(LotObjectGpu::shows_shine))
+        .filter(|_| !in_room && assets.gpu.is_some_and(LotObjectGpu::shows_shine))
         .map(|part| {
             Some(
                 lod.diffuse_uses
@@ -2206,12 +2219,19 @@ fn resolve_colors(
         let sources = replacement.into_iter().chain(authored);
         let mut color = None;
         for key in sources {
-            active.insert(key);
             let texture = TextureFrame {
                 key,
                 index: 0,
                 linear,
             };
+            if index >= shine_base
+                && (assets.gpu).is_some_and(|gpu| {
+                    !gpu.takes_shine() && gpu.resident_static_image(texture).is_none()
+                })
+            {
+                break;
+            }
+            active.insert(key);
             if let Some(bytes) = assets
                 .gpu
                 .and_then(|gpu| gpu.resident_static_image(texture))

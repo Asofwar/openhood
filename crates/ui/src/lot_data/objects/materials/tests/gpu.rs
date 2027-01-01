@@ -266,6 +266,84 @@ fn a_material_state_colours_the_instance_that_selected_it() -> Result<()> {
     Ok(())
 }
 
+/// A reflection is loaded for an object outdoors, and only while the card has room.
+#[test]
+#[ignore = "requires a GPU adapter without a window"]
+fn a_reflection_needs_an_object_outdoors_and_room_on_the_card() -> Result<()> {
+    use oh_formats::rcol::{DiffuseUse, Shine};
+    let pair = || {
+        Pair::with(|lod| {
+            let shine = Shine {
+                map: texture(lod.key, 4),
+                color: [1.; 3],
+                power: 20.,
+                offset: 0.1,
+                level: 0.,
+            };
+            let diffuse = DiffuseUse {
+                color: [1.; 3],
+                cutoff: 0.,
+                shine: Some(shine),
+            };
+            lod.diffuse_uses.states = vec![(STATE, 0, Some(diffuse))];
+        })
+    };
+    let mut view = View::new()?;
+    let settle = |pair: &mut Pair, gpu: &LotObjectGpu| -> Result<ObjectFrame> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let eye = (&pair.near, None, None);
+            let now = Instant::now();
+            let frame = (pair.objects)
+                .update_views(&pair.assets, eye, None, now, Some(gpu))
+                .main;
+            let ready = (frame.objects.values()).all(|state| *state == ObjectStatus::Ready);
+            if ready && !frame.groups.is_empty() {
+                return Ok(frame);
+            }
+            ensure!(Instant::now() < deadline, "{:?}", frame.objects);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let shining = |frame: &ObjectFrame| -> Vec<usize> {
+        let groups = frame.groups.iter().filter(|group| !group.shines.is_empty());
+        let instances = groups.flat_map(|group| &group.instances);
+        instances.map(|instance| instance.placement_index).collect()
+    };
+    let mut rooms = pair()?;
+    (rooms.objects).set_material_states(&[(FIRST, STATE), (SECOND, STATE)]);
+    rooms.objects.placements[0].in_room = true;
+    assert_eq!(shining(&settle(&mut rooms, &view.gpu)?), [1]);
+
+    let mut street = pair()?;
+    street.objects.set_material_states(&[(FIRST, STATE)]);
+    let frame = settle(&mut street, &view.gpu)?;
+    assert_eq!(shining(&frame), [0]);
+    let gpu = (&view.device, &view.queue);
+    let draw = |gpu_cache: &mut LotObjectGpu| -> Result<(usize, u64)> {
+        let mut placements = Vec::new();
+        let (drawn, _) = gpu_cache.prepare_with_terrain_shadow(
+            gpu,
+            &view.renderer,
+            &frame,
+            None,
+            Some(&mut placements),
+        )?;
+        Ok((drawn.stats.omitted_by_budget, drawn.stats.resident_bytes))
+    };
+    let (_, full) = draw(&mut view.gpu)?;
+    assert!(view.gpu.takes_shine());
+    // One byte less, and the object stays without its map, which is not loaded again.
+    let mut tight = LotObjectGpu::new(&view.device, 2, full - 1)?;
+    assert_eq!(draw(&mut tight)?.0, 0);
+    assert!(!tight.takes_shine());
+    assert!(shining(&settle(&mut street, &tight)?).is_empty());
+    tight.set_budget(full + (1 << 20));
+    draw(&mut tight)?;
+    assert!(tight.takes_shine());
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a GPU adapter without a window"]
 fn a_lit_window_that_looks_up_glows() -> Result<()> {

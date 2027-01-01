@@ -182,6 +182,11 @@ fn shade_exterior_material(
         - direct_subtraction * direct;
 }
 
+// Zero to the power zero is one in the game, and not a number on a modern card.
+fn highlight(cosine: f32, power: f32) -> f32 {
+    return pow(clamp(cosine, 1e-30, 1.0), power);
+}
+
 // What a Phong surface outdoors reflects: a highlight of the sun and of each lamp,
 // and the captured surroundings, more of them at a low angle. Sun and lamps
 // count on their side only, the sun also by its shadow.
@@ -197,12 +202,12 @@ fn shine(input: VertexOutput, front: bool, visibility: f32) -> vec3<f32> {
     let power = gloss.w - 1.0;
     let sun = sunlight.toward_light.xyz;
     var light = sunlight.sun_color.rgb * clamp(100.0 * dot(normal, sun) * visibility, 0.0, 1.0)
-        * pow(clamp(dot(mirrored, sun), 0.0, 1.0), power);
+        * highlight(dot(mirrored, sun), power);
     let first = u32(input.lamps.x);
     for (var i = 0u; i < u32(input.lamps.y); i++) {
         let lamp = object_lamps[first + i];
         light += lamp.color.rgb * clamp(100.0 * dot(normal, lamp.direction.xyz), 0.0, 1.0)
-            * pow(clamp(dot(mirrored, lamp.direction.xyz), 0.0, 1.0), power);
+            * highlight(dot(mirrored, lamp.direction.xyz), power);
     }
     let ray = rotate_y(mirrored, sunlight.diffuse_probe.yz);
     // A face of the cube spans two units at the distance one.

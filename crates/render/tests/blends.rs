@@ -527,11 +527,11 @@ fn black_paint_reflects_the_sun_and_the_surroundings() -> Result<()> {
     let paint = preview.upload_image(device, queue, &texel([0, 0, 0, 255]));
     let full = preview.upload_image(device, queue, &texel([255; 4]));
     let none = preview.upload_image(device, queue, &texel([0, 0, 0, 255]));
-    let shot = |map: Option<&_>, eye, toward_light| {
+    let polished = |map: Option<&_>, power, eye, toward_light| {
         let shine = Shine {
             map: "00000000:00000000:0000000000000000".parse()?,
             color: [1., 0.5, 1.],
-            power: 200.,
+            power,
             offset: 0.5,
             level: 1.,
         };
@@ -561,6 +561,7 @@ fn black_paint_reflects_the_sun_and_the_surroundings() -> Result<()> {
             .with_gamma_curve(GammaCurve::new([1e6; 3])?);
         stage.lit_pixel(&scene, &view, Some(&probe), toward_light)
     };
+    let shot = |map, eye, toward_light| polished(map, 200., eye, toward_light);
     let (front, aside) = ([0., 0., 5.], [3., 0., 1.5]);
     let (behind, ahead) = ([0., 0., -1.], [0., 0., 1.]);
     // Without a map for it the paint stays black, and a black map hides all.
@@ -578,5 +579,12 @@ fn black_paint_reflects_the_sun_and_the_surroundings() -> Result<()> {
     // The sun stands where the eye sees its reflection, and then elsewhere.
     near(shot(Some(&full), front, ahead)?, [1., 0.5 + middle[1], 1.]);
     near(shot(Some(&full), front, [0.6, 0., 0.8])?, middle);
+    // Without a power the whole lit side shines, also away from the reflection.
+    let low = [0.96, 0., 0.28];
+    near(shot(Some(&full), aside, low)?, edge);
+    near(
+        polished(Some(&full), 0., aside, low)?,
+        [1., 0.5 + edge[1], 1.],
+    );
     Ok(())
 }
