@@ -37,6 +37,9 @@ pub struct ParticleDrawable<'a> {
     pub texture: Tgi,
     /// The world transform of a model particle, size included; `None` for sprites.
     pub model: Option<ParticlePose>,
+    /// A picture on the ground: the size is its full width and the position its
+    /// centre, and the frame gives it its geometry.
+    pub decal: bool,
     /// Explicit geometry when the command draws a trail.
     pub ribbon: Option<RibbonQuad>,
     pub draw: &'a ParticleDraw,

@@ -8,7 +8,7 @@ use oh_formats::swarm::{
 };
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
-use super::{beam, emitter, meta, model, ribbon, sequence};
+use super::{beam, decal, emitter, meta, model, ribbon, sequence};
 use crate::object_audio::{prepare_swarm_sound, PreparedSwarmSound, SwarmSoundInstance};
 
 /// What a visual graph needs from the scene that owns it.
@@ -124,6 +124,7 @@ enum Child {
     Model(Box<model::Instance>),
     Ribbon(Box<ribbon::Trail>),
     Beam(Box<beam::Beam>),
+    Decal(Box<decal::Decal>),
     Sequence(Box<sequence::Sequence>),
 }
 
@@ -1097,6 +1098,7 @@ impl Graph {
                 Child::Model(model) => model.floats(id, values),
                 Child::Ribbon(trail) => trail.floats(id, values),
                 Child::Beam(beam) => beam.floats(id, values),
+                Child::Decal(decal) => decal.floats(id, values),
                 Child::Sound { .. } | Child::Sequence(_) => {}
             }
         }
@@ -1277,6 +1279,14 @@ impl Graph {
                     sequence.advance(seconds, [space, local], view, random, mixer, host)?;
                 }
                 Child::Model(model) => model.advance(world, occurrence.scales),
+                Child::Decal(decal) => {
+                    decal.advance(
+                        seconds,
+                        compose(space, root),
+                        occurrence.place,
+                        occurrence.scales,
+                    );
+                }
                 Child::Beam(beam) => beam.advance(
                     seconds,
                     compose(space, root),
@@ -1490,6 +1500,7 @@ impl Graph {
                 Child::Model(model) => model.visit(&self.source, tint, visit),
                 Child::Ribbon(trail) => trail.visit(&self.source, tint, visit),
                 Child::Beam(beam) => beam.visit(&self.source, tint, visit),
+                Child::Decal(decal) => decal.visit(&self.source, visit),
                 Child::Sequence(sequence) => sequence.visit(tint, visit),
             }
         }
@@ -1505,6 +1516,7 @@ impl Child {
             Self::Model(model) => model.is_active(),
             Self::Ribbon(trail) => trail.is_active(),
             Self::Beam(beam) => beam.is_active(),
+            Self::Decal(decal) => decal.is_active(),
             Self::Sequence(sequence) => sequence.is_active(),
         }
     }
@@ -1528,6 +1540,7 @@ impl Occurrence {
             Child::Ribbon(trail) => trail.start(rng),
             Child::Beam(beam) if hard => beam.start_hard(),
             Child::Beam(beam) => beam.start(),
+            Child::Decal(decal) => decal.start(),
             Child::Sequence(sequence) => sequence.start(hard),
             Child::Sound { prepared, voice } if voice.is_none() => {
                 let world = compose(pose.context("unresolved Swarm sound pose")?, self.parent);
@@ -1560,6 +1573,7 @@ impl Occurrence {
             Child::Model(model) => model.stop(),
             Child::Ribbon(trail) => trail.stop(),
             Child::Beam(beam) => beam.stop(mode),
+            Child::Decal(decal) => decal.stop(),
             Child::Sequence(sequence) => sequence.stop(mode, mixer),
         }
     }
@@ -1632,7 +1646,10 @@ impl<'a> Ends<'a> {
             CommandTarget::Particle(index) => {
                 self.surfaces(&effect.emitters.get(index)?.environment)
             }
-            CommandTarget::Ribbon(_) | CommandTarget::Beam(_) | CommandTarget::Sound(_) => Some(0.),
+            CommandTarget::Ribbon(_)
+            | CommandTarget::Beam(_)
+            | CommandTarget::Decal(_)
+            | CommandTarget::Sound(_) => Some(0.),
             CommandTarget::Visual(_) | CommandTarget::Model(_) | CommandTarget::Sequence(_) => None,
         }
     }
@@ -1778,6 +1795,7 @@ fn lifespan(effect: &ParticleEffect, target: CommandTarget, quality: Option<u8>)
         CommandTarget::Metaparticle(i) => meta::lifespan(effect.metaparticles.get(i)?)?,
         CommandTarget::Ribbon(i) => ribbon::lifespan(effect.ribbons.get(i)?)?,
         CommandTarget::Beam(i) => beam::lifespan(effect.beams.get(i)?)?,
+        CommandTarget::Decal(i) => decal::lifespan(effect.decals.get(i)?)?,
         CommandTarget::Sequence(i) => sequence::lifespan(effect.sequences.get(i)?)?,
         CommandTarget::Sound(i) => {
             Some(effect.sounds.get(i)?.play_time).filter(|&seconds| seconds > 0.)?
@@ -2006,6 +2024,10 @@ fn build_child(
         CommandTarget::Beam(index) => Child::Beam(Box::new(
             beam::Beam::new(effect.clone(), index, placement)
                 .with_context(|| format!("Swarm beam {index}"))?,
+        )),
+        CommandTarget::Decal(index) => Child::Decal(Box::new(
+            decal::Decal::new(effect.clone(), index, placement)
+                .with_context(|| format!("Swarm decal {index}"))?,
         )),
         CommandTarget::Sequence(index) => {
             ensure!(

@@ -9,7 +9,7 @@
 //! numbers. `docs/formats/swarm.md` describes the rules in prose.
 
 use std::{
-    collections::BTreeMap,
+    collections::{btree_map::Entry, BTreeMap},
     sync::{Arc, OnceLock},
 };
 
@@ -155,6 +155,11 @@ pub fn load_particle_effect(vfs: &Vfs, name: &str) -> Result<Option<LoadedPartic
             load_particle_image(vfs, Some(primary), 0)?
         };
         textures.insert(primary, texture);
+    }
+    for decal in &effect.decals {
+        if let Entry::Vacant(entry) = textures.entry(decal.texture) {
+            entry.insert(load_particle_image(vfs, Some(decal.texture), 0)?);
+        }
     }
     Ok(Some(LoadedParticleEffect {
         effect: Arc::new(effect),

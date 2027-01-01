@@ -32,7 +32,7 @@ row 4778. The emitter references the original image
 `00B2D882:00000000:794456948D5D8EF7` in FullBuild2. The asset loader
 decodes that image through the normal DDS path and retains its alpha
 and the original draw flags. The visual graph reader resolves particle,
-sound, nested visual, metaparticle, sequence, model, ribbon and beam commands. Rows of every
+sound, nested visual, metaparticle, sequence, model, ribbon, beam and decal commands. Rows of every
 other section are typed by the component reader below, but the graph
 does not use them yet.
 Non-image draw formats require further support.
@@ -578,10 +578,12 @@ Kind-specific content:
   damping, bank amount and restore, attractor origin and attractor, the
   path and a tractor reset speed. `butterflyMonarchFree` uses row 35,
   which starts `butterflyMonarch` for each particle and has no death visual.
-- Decal (3): flags, texture instance, three fields of unestablished meaning
-  (byte, word, byte), lifetime, rotation, size, alpha, color and aspect
+- Decal (3): flags, texture instance, a byte and a word of unestablished
+  meaning, a byte for what follows the lifetime (0 starts again, 1 ends the
+  decal, 2 keeps the last frame), lifetime, rotation, size, alpha, color and aspect
   curves, three variations, texture repeat and offset, emit-color map and a
-  final byte present from version 2.
+  final byte present from version 2: the number of the value that a parameter
+  with pairs of value and number holds for this row.
 - Sequence (4): a list of elements, each a time range and a visual name,
   then a flag word.
 - Sound (5): described above.

@@ -49,7 +49,7 @@ fn key(id: u64, type_id: u32) -> Tgi {
     }
 }
 
-fn brush(tool: u32, key: Tgi) -> Result<TerrainBrush> {
+fn product(tool: u32, key: Tgi) -> Result<TerrainBrush> {
     let expected = match tool {
         15 => build::SCULPT,
         18 => build::PAINT,
@@ -61,8 +61,23 @@ fn brush(tool: u32, key: Tgi) -> Result<TerrainBrush> {
     Ok(build::terrain_brush(expected, &data)?)
 }
 
+pub(crate) fn brush(tool: u32, key: Tgi) -> Option<TerrainBrush> {
+    product(tool, key).ok()
+}
+
 pub(crate) fn brush_ready(tool: u32, key: Tgi) -> bool {
-    brush(tool, key).is_ok()
+    brush(tool, key).is_some()
+}
+
+/// The point of the ground of a lot that is nearest to a world point.
+pub(crate) fn on_ground(lot: u64, point: [f32; 3]) -> Option<[f32; 3]> {
+    use crate::route_search::world_lot::{on_lot, LotPoint, LotView};
+    let package = save_resource_scope::active_package().ok()??;
+    let view = LotView::read(&package, lot)?;
+    let local = view.local(point);
+    let [x, z] = on_lot([local.x, local.z], view.dimensions().map(|v| v as u32));
+    let y = view.floor(LotPoint { x, y: 0., z }, 0).ok()? as f32;
+    Some(view.world_point(LotPoint { x, y, z }))
 }
 
 impl TerrainChange {
@@ -112,7 +127,7 @@ impl TerrainChange {
                 Edit::Height(edit)
             }
             15 | 18 | 23 => {
-                let brush = brush(stroke.tool, stroke.key)?;
+                let brush = product(stroke.tool, stroke.key)?;
                 let scale = if stroke.tool == 18 { 4 } else { 1 };
                 let ticks: Vec<_> = stroke.trail.iter().copied().filter_map(local).collect();
                 let points = if ticks.is_empty() {
@@ -181,7 +196,8 @@ fn rasterize(
     let [width, height] = [image.width(), image.height()];
     ensure!(width != 0 && height != 0, "empty brush tip");
     let factor = scale as f32;
-    let radius = brush.width * stroke.width.unwrap_or(1.) * factor;
+    // The width goes across the whole tip.
+    let radius = brush.width * stroke.width.unwrap_or(1.) * factor / 2.;
     ensure!(radius.is_finite() && radius > 0., "invalid brush radius");
     let softness = (stroke.softness.unwrap_or(0.) / 10.).clamp(0., 1.);
     let [max_x, max_z] = size.map(|n| n.saturating_mul(scale));
