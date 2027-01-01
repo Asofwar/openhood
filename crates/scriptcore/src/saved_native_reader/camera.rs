@@ -297,6 +297,7 @@ fn step_follow(reader: &mut Reader, seconds: f32) -> bool {
 fn count_request(reader: &mut Reader) {
     reader.camera_requests = reader.camera_requests.wrapping_add(1);
     reader.camera_visibility.forget_player();
+    place_observers(reader);
 }
 
 /// How far the player may be beside a followed object and still be on it.
@@ -373,16 +374,26 @@ pub(super) fn apply_pose(reader: &mut Reader, eye: [f32; 3], target: [f32; 3]) -
     if !reader.particle_scene.set_view(eye, forward) {
         return false;
     }
-    // The script camera is the audio listener; its right axis is
-    // forward x up in the Y-up world.
+    reader.applied_camera = Some(SavedCameraView { eye, target });
+    place_observers(reader);
+    true
+}
+
+/// Sets the listener and the view of the particles to the shown camera. The
+/// original has one camera for the scripts, the sound and the picture.
+fn place_observers(reader: &mut Reader) {
+    let Some(SavedCameraView { eye, target }) = shown(reader) else {
+        return;
+    };
+    let forward: [f32; 3] = std::array::from_fn(|axis| target[axis] - eye[axis]);
+    reader.particle_scene.set_view(eye, forward);
+    // The right axis is forward x up in the Y-up world.
     let right = [-forward[2], 0., forward[0]];
     reader.sounds.set_listener(
         crate::object_audio::audio_position(eye),
         crate::object_audio::audio_position(right),
         crate::object_audio::audio_position(forward),
     );
-    reader.applied_camera = Some(SavedCameraView { eye, target });
-    true
 }
 
 pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
@@ -567,11 +578,13 @@ fn publish_manual(
     let beside = reader
         .applied_camera
         .map(|view| reader.camera_transition.centre(view));
-    i32::from(
-        reader
-            .camera_visibility
-            .set_manual(planes, pose, (beside, raised)),
-    )
+    let accepted = reader
+        .camera_visibility
+        .set_manual(planes, pose, (beside, raised));
+    if accepted {
+        place_observers(reader);
+    }
+    i32::from(accepted)
 }
 
 fn with_controller<T>(read: impl FnOnce(SavedCameraView, [f32; 3]) -> T) -> Option<T> {
@@ -598,9 +611,21 @@ fn with_kept_controller<T>(read: impl Fn(SavedCameraView, [f32; 3]) -> T) -> Opt
     Some(read(pose, centre))
 }
 
+/// The view for the sound, the particles and the surroundings. Unlike [`seen`]
+/// it leaves the view of the player at a command of the scripts, before the
+/// window has drawn the new one.
+pub(super) fn shown(reader: &Reader) -> Option<SavedCameraView> {
+    reader
+        .camera_visibility
+        .player()
+        .filter(|_| reader.camera_controller_type != cas::CONTROLLER)
+        .map(|player| player.pose)
+        .or(reader.applied_camera)
+}
+
 /// Position of the eye, for a caller that already holds the readers.
 pub(super) fn eye(reader: &Reader) -> Option<[f32; 3]> {
-    controller_pose(reader).map(|(pose, _)| pose.eye)
+    shown(reader).map(|pose| pose.eye)
 }
 
 /// The pose of the active controller and the centre of its orbit.
@@ -950,6 +975,23 @@ pub(super) mod tests {
         drop(mount);
         assert_eq!(controller_type(), 1);
         Ok(())
+    }
+
+    /// The window shows the view of the player and publishes it, or takes it
+    /// back.
+    #[allow(unsafe_code)]
+    pub(in crate::saved_native_reader) fn publish(pose: Option<SavedCameraView>) {
+        let view = pose.map(|pose| ManualCameraView {
+            frustum: ScreenCameraPlanes {
+                planes: [[0., 0., -1., 0.]; 6],
+            },
+            pose,
+            raised: Default::default(),
+        });
+        let view = view.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: the setter borrows the view for this call only.
+        let status = unsafe { openhood_set_manual_camera_v3(view) };
+        assert_eq!(status, 1);
     }
 
     pub(in crate::saved_native_reader) fn object(

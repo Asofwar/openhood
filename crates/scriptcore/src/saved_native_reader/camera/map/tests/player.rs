@@ -1,25 +1,15 @@
 //! The view that the player moved in the window and the commands after it.
 use super::*;
-use crate::saved_camera::{ManualCameraView, SavedCameraView, ScreenCameraPlanes};
-use camera::tests::object;
+use crate::saved_camera::SavedCameraView;
+use camera::tests::{object, publish};
 
 const YAW_RIGHT: u32 = 8;
 const ZOOM_IN: u32 = 1;
 const ZOOM_OUT: u32 = 2;
 
 /// The window shows the view of the player and publishes it.
-#[allow(unsafe_code)]
 fn show(eye: [f32; 3], target: [f32; 3]) {
-    let view = ManualCameraView {
-        frustum: ScreenCameraPlanes {
-            planes: [[0., 0., -1., 0.]; 6],
-        },
-        pose: SavedCameraView { eye, target },
-        raised: Default::default(),
-    };
-    // SAFETY: the setter borrows the view for this call only.
-    let status = unsafe { camera::openhood_set_manual_camera_v3(&view) };
-    assert_eq!(status, 1);
+    publish(Some(SavedCameraView { eye, target }));
 }
 
 /// What the window reads of the game's camera.
@@ -52,6 +42,37 @@ fn start() {
 fn assert_near(a: [f32; 3], b: [f32; 3], limit: f32) {
     let apart = transition::separation(a, b);
     assert!(apart <= limit, "{a:?} and {b:?} are {apart} apart");
+}
+
+#[test]
+fn the_listener_and_the_particles_follow_the_view_the_player_sees() {
+    mounted(|| {
+        start();
+        // A voice at the place is out of reach of who is 50 m away.
+        let hears = |place: [f32; 3]| {
+            let spatial = oh_audio::Spatial::new(1., 50., 1., false);
+            let place = crate::object_audio::audio_position(place);
+            reader(|r| !r.sounds.culls(&spatial, place))
+        };
+        let (home, away) = ([0.; 3], [500., 0., 0.]);
+        let at = |place| {
+            let particles = reader(|r| r.particle_scene.eye()).unwrap();
+            assert_near(particles, place, 20.);
+            hears(place)
+        };
+        assert!(at(home) && !hears(away));
+        show([500., 0., 8.], away);
+        assert!(at(away) && !hears(home));
+        // The scripts move their camera beside the view of the player.
+        reader(|r| assert!(camera::apply_pose(r, [0., 0., 9.], home)));
+        assert!(at(away) && !hears(home));
+        camera::controller::select(camera::cas::CONTROLLER);
+        assert!(at(home) && !hears(away));
+        camera::controller::select(1);
+        assert!(at(away) && !hears(home));
+        publish(None);
+        assert!(at(home) && !hears(away));
+    });
 }
 
 #[test]
