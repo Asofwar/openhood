@@ -263,6 +263,7 @@ struct Overlay {
 struct OverlayPipelines {
     alpha: RenderPipeline,
     glass: RenderPipeline,
+    pane: RenderPipeline,
     glow: RenderPipeline,
 }
 
@@ -1890,7 +1891,7 @@ impl PreviewRenderer {
             .iter()
             .map(|&(part, blend)| {
                 let factors = match blend {
-                    Blend::Alpha => None,
+                    Blend::Alpha | Blend::Pane => None,
                     Blend::Glass { diffuse } => Some([diffuse, [0.; 4], [0.; 4], [0.; 4], [0.; 4]]),
                     Blend::Glow {
                         diffuse,
@@ -1939,6 +1940,7 @@ impl PreviewRenderer {
             pass.set_pipeline(match overlay.blend {
                 Blend::Alpha => &pipelines.alpha,
                 Blend::Glass { .. } => &pipelines.glass,
+                Blend::Pane => &pipelines.pane,
                 Blend::Glow { .. } => &pipelines.glow,
             });
             let binding = overlay

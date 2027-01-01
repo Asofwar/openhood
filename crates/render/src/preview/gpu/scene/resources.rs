@@ -403,6 +403,7 @@ impl Resources {
         let overlays = OverlayPipelines {
             alpha: overlay("shaded_overlay", COVERED),
             glass: overlay("shaded_glass", COVERED),
+            pane: sim_pipeline("shaded_pane", back, Some(ADDED), no_stencil(), false),
             glow: overlay("shaded_glow", ADDED),
         };
         let billboards = |lit, mixing| {
