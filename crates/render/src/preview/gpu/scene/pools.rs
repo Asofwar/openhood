@@ -1,5 +1,6 @@
 //! The water of pools. It shows the lit scene below it, bent by the ripples,
 //! with the sun and the sky mirrored on top.
+use super::super::samples::SampledDevice;
 use super::{vertex_layouts, CameraView, GpuCube, GpuMesh, PreviewRenderer, COLOR, DEPTH};
 use crate::preview::gpu::sea::{SeaSurface, WaterKind};
 use crate::preview::gpu::world_terrain::{plan_colors, upload_rgba_texture};
@@ -189,7 +190,11 @@ pub(super) struct PoolPass {
 }
 
 impl PoolPass {
-    pub fn new(device: &Device, preview: &PreviewRenderer, snapshot: &BindGroupLayout) -> Self {
+    pub fn new(
+        device: &SampledDevice<'_>,
+        preview: &PreviewRenderer,
+        snapshot: &BindGroupLayout,
+    ) -> Self {
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Pool water"),
             source: ShaderSource::Wgsl(

@@ -77,6 +77,8 @@ pub(super) struct State {
     reflections: bool,
     /// Whether the scene casts shadows, applied the same way.
     shadows: bool,
+    /// The step of edge smoothing in samples per pixel, applied the same way.
+    samples: u32,
     error: u32,
     line: i32,
 }
@@ -118,6 +120,7 @@ impl State {
             values: Store::new(),
             reflections: true,
             shadows: true,
+            samples: 0,
             error,
             line,
         };
@@ -146,6 +149,8 @@ impl State {
     pub(super) fn apply(&mut self) {
         self.reflections = self.flag("RenderReflectionsEnabled", true);
         self.shadows = self.flag("RenderShadowsEnabled", true);
+        let samples = self.lookup("Config", "FSAALevel").map_or(0, decimal);
+        self.samples = samples.try_into().unwrap_or(0);
     }
 
     fn flag(&self, name: &str, default: bool) -> bool {
@@ -238,6 +243,12 @@ pub extern "system" fn oh_scene_shadows_v1() -> i8 {
     i8::from(state().shadows)
 }
 
+/// Asked for each frame like [`oh_mirror_reflections_v1`].
+#[no_mangle]
+pub extern "system" fn oh_scene_samples_v1() -> u32 {
+    state().samples
+}
+
 pub(crate) fn config(name: &str, default: i32) -> i32 {
     state().lookup("Config", name).map_or(default, decimal)
 }
@@ -313,6 +324,7 @@ mod tests {
             values: Default::default(),
             reflections: true,
             shadows: true,
+            samples: 0,
             error: 0,
             line: -1,
         };

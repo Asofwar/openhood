@@ -4,11 +4,12 @@ use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use wgpu::*;
 
+use super::samples::{SampledDevice, SampledTarget};
 use super::sea::WaterKind;
 use super::{
     fullbright_vertex_layouts, lightmap_vertex_layouts, vertex_entry, vertex_layouts, CameraView,
     GpuCube, GpuMesh, Instance, InstanceBatch, InstanceBuffer, InstanceDraw, PreviewRenderer,
-    RenderTarget, SimParts, SpecialPipelines, COLOR, DEPTH,
+    RenderTarget, SimParts, SpecialPipelines, SurfacePipelines, COLOR, DEPTH,
 };
 use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
 use crate::preview::TerrainFog;
@@ -189,6 +190,7 @@ pub struct SceneEffects<'a> {
 
 /// Draws authored surfaces and object instances with a common directional light.
 pub struct SceneRenderer {
+    samples: u32,
     no_render: bool,
     no_fill: bool,
     settings: CascadeSettings,
@@ -196,6 +198,57 @@ pub struct SceneRenderer {
     terrain_shadow: Mutex<()>,
     refraction: Mutex<Option<Refraction>>,
     mirror: std::sync::OnceLock<mirror::MirrorPass>,
+    smooth: Mutex<Option<Box<Smooth>>>,
+}
+
+/// The programs of the scene pass for several samples per pixel, made on their
+/// first use. The frame keeps all its other state in the renderer that holds them.
+struct Smooth {
+    samples: u32,
+    /// Only its programs and the passes over a snapshot are in use.
+    scene: SceneRenderer,
+    surfaces: SurfacePipelines,
+    sprites: particles::Pipelines,
+    /// Given back by [`SceneRenderer::free_samples`].
+    target: Option<SampledTarget>,
+}
+
+impl Smooth {
+    fn prepare<'a>(
+        held: &'a mut Option<Box<Self>>,
+        device: &SampledDevice<'_>,
+        preview: &PreviewRenderer,
+        settings: CascadeSettings,
+        size: [u32; 2],
+    ) -> &'a Self {
+        let samples = device.samples();
+        if held
+            .as_ref()
+            .is_some_and(|smooth| smooth.samples != samples)
+        {
+            *held = None;
+        }
+        let smooth = held.get_or_insert_with(|| {
+            // No depth map is drawn here.
+            let settings = CascadeSettings {
+                resolution: 1,
+                ..settings
+            };
+            Box::new(Self {
+                samples,
+                scene: SceneRenderer::with_samples(device, preview, settings),
+                surfaces: preview.surface_pipelines(device),
+                sprites: particles::Pipelines::new(device, &ParticlePass::atlas_layout(device)),
+                target: None,
+            })
+        });
+        if (smooth.target.as_ref()).is_none_or(|target| target.size != size) {
+            // The old one goes first: both together may not fit.
+            smooth.target = None;
+            smooth.target = Some(SampledTarget::new(device, size, samples));
+        }
+        smooth
+    }
 }
 
 /// The passes over a snapshot of the scene. Each is made on its first use.
@@ -219,7 +272,17 @@ impl SceneRenderer {
             settings.resolution <= device.limits().max_texture_dimension_2d,
             "shadow maps exceed device limits"
         );
-        Ok(Self {
+        let device = &SampledDevice::single(device);
+        Ok(Self::with_samples(device, preview, settings))
+    }
+
+    fn with_samples(
+        device: &SampledDevice<'_>,
+        preview: &PreviewRenderer,
+        settings: CascadeSettings,
+    ) -> Self {
+        Self {
+            samples: 1,
             no_render: false,
             no_fill: false,
             settings,
@@ -227,13 +290,29 @@ impl SceneRenderer {
             terrain_shadow: Mutex::new(()),
             refraction: Mutex::new(None),
             mirror: Default::default(),
-        })
+            smooth: Mutex::new(None),
+        }
     }
 
     /// Replaces the list of lamps that the instances of the next frame point into:
     /// see [`Instance::with_lamps`](super::super::Instance::with_lamps).
     pub fn set_object_lamps(&self, queue: &Queue, lamps: &[ObjectLamp]) {
         self.resources.set_object_lamps(queue, lamps);
+    }
+
+    /// Samples per pixel of the scene, a step of [`super::supported_samples`].
+    /// The views of mirrors and the captures of probes always have one.
+    pub fn set_samples(&mut self, samples: u32) {
+        self.samples = samples.max(1);
+    }
+
+    /// Gives back the textures of several samples. The programs stay: the next
+    /// frame that needs them would wait for them again.
+    pub fn free_samples(&mut self) {
+        let held = (self.smooth.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(smooth) = held {
+            smooth.target = None;
+        }
     }
 
     /// Disable the main scene submission or retain all its draws while
@@ -494,6 +573,14 @@ impl SceneRenderer {
             return Ok(None);
         }
         ensure!(probe_yaw.is_finite(), "invalid reflection probe yaw");
+        let mut held = (self.smooth.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let samples = if camera.for_mirror { 1 } else { self.samples };
+        let sampled = &SampledDevice::new(device, samples);
+        let smooth = (samples > 1)
+            .then(|| Smooth::prepare(&mut held, sampled, preview, self.settings, target.size));
+        let passes = smooth.map_or(self, |smooth| &smooth.scene);
+        let surfaces = smooth.map_or(&preview.surfaces, |smooth| &smooth.surfaces);
+        let sprites = smooth.map(|smooth| &smooth.sprites);
         let mut inline = None;
         let mut prepared = None;
         match terrain_shadow.filter(|_| light.shadows) {
@@ -677,7 +764,7 @@ impl SceneRenderer {
             self.resources
                 .lighting_for_scene(device, terrain.map(|(_, view)| view), probe);
         let sky = camera.sky_gradient().map(|gradient| {
-            let sky = self.resources.sky(device);
+            let sky = passes.resources.sky(sampled);
             let shown = sky.write(queue, camera, gradient);
             (sky, shown)
         });
@@ -685,13 +772,18 @@ impl SceneRenderer {
             .as_deref()
             .filter(|_| !camera.for_mirror)
             .map_or(&target.color, gamma::GammaBlit::source);
+        // The passes after the scene read the resolved colors.
+        let (drawn, depth, resolved) = match smooth.and_then(|smooth| smooth.target.as_ref()) {
+            Some(target) => (&target.color, &target.depth, Some(color)),
+            None => (color, &target.depth, None),
+        };
         let mirrors = effects.mirrors.iter().map(|mirror| {
-            let pass = (self.mirror).get_or_init(|| mirror::MirrorPass::new(device, preview));
+            let pass = (passes.mirror).get_or_init(|| mirror::MirrorPass::new(sampled, preview));
             (pass, pass.bind(device, queue, mirror))
         });
         let mirrors: Vec<_> = mirrors.collect();
         let sight = effects.sight.map(|sight| {
-            let pass = (self.mirror).get_or_init(|| mirror::MirrorPass::new(device, preview));
+            let pass = (passes.mirror).get_or_init(|| mirror::MirrorPass::new(sampled, preview));
             (sight, pass, pass.bind_sight(device, queue, sight))
         });
         let needed = if self.no_fill {
@@ -705,7 +797,7 @@ impl SceneRenderer {
             }
         };
         if (scene.surfaces.iter()).any(|batch| batch.mesh.visible_occult().is_some()) {
-            self.resources.prepare_occults(device, preview);
+            passes.resources.prepare_occults(sampled, preview);
         }
         let ghosts: Vec<_> = scene
             .surfaces
@@ -729,8 +821,8 @@ impl SceneRenderer {
         {
             let mut pass = scene_pass(
                 &mut encoder,
-                color,
-                &target.depth,
+                (drawn, resolved),
+                depth,
                 "Lot color",
                 Some(Color {
                     r: 0.09,
@@ -761,26 +853,27 @@ impl SceneRenderer {
                 &mut pass,
                 scene,
                 BatchPass::Material(
-                    &self.resources.color,
-                    bloom.map(|_| &self.resources.terrain_bloom),
+                    &passes.resources.color,
+                    bloom.map(|_| &passes.resources.terrain_bloom),
                     Some([
-                        &self.resources.fullbright,
-                        &self.resources.interior,
-                        &self.resources.emission,
+                        &passes.resources.fullbright,
+                        &passes.resources.interior,
+                        &passes.resources.emission,
                     ]),
                 ),
             );
             if let Some(plants) = plants {
-                plants.draw(&mut pass, &self.resources.plants.color, PlantPass::Color);
+                plants.draw(&mut pass, &passes.resources.plants.color, PlantPass::Color);
             }
             if let Some(particles) = effects.particles {
-                particles.draw_models(&mut pass, &self.resources.particle_models);
+                particles.draw_models(&mut pass, &passes.resources.particle_models);
             }
             draw_batches(
                 preview,
                 &mut pass,
                 scene,
                 BatchPass::Mirror {
+                    pipelines: surfaces,
                     probe: probe.and_then(SceneProbe::captured_cube),
                     preserve_alpha: bloom.is_some(),
                 },
@@ -808,26 +901,26 @@ impl SceneRenderer {
                 }
             }
             if !effects.burnt.is_empty() {
-                pass.set_pipeline(&self.resources.burnt);
+                pass.set_pipeline(&passes.resources.burnt);
                 pass.set_bind_group(0, &preview.view, &[]);
                 pass.set_bind_group(2, lighting.as_ref(), &[]);
                 for floor in effects.burnt {
                     floor.draw(&mut pass);
                 }
             }
-            draw_batches(preview, &mut pass, scene, BatchPass::DropShadow);
+            draw_batches(preview, &mut pass, scene, BatchPass::DropShadow(surfaces));
             if !seas.is_empty() {
                 pass.set_bind_group(0, &preview.view, &[]);
                 pass.set_bind_group(2, lighting.as_ref(), &[]);
                 for (batch, surface) in seas {
                     pass.set_pipeline(match surface.kind {
-                        WaterKind::Sea => &self.resources.sea,
-                        _ => &self.resources.lot_water,
+                        WaterKind::Sea => &passes.resources.sea,
+                        _ => &passes.resources.lot_water,
                     });
                     surface.draw(&mut pass, batch.mesh, batch.parts);
                 }
             }
-            self.draw_faded(
+            passes.draw_faded(
                 preview,
                 &mut pass,
                 (scene, plants),
@@ -840,20 +933,20 @@ impl SceneRenderer {
                     &mut pass,
                     objects,
                     camera,
-                    (&self.resources.jets, lighting.as_ref()),
+                    (&passes.resources.jets, lighting.as_ref()),
                 )?;
             }
             if let Some((rain, falling)) = rain.zip(falling.as_ref()) {
-                let gpu = (device, &self.resources.rain_pipelines);
+                let gpu = (device, &passes.resources.rain_pipelines);
                 falling.draw(gpu, &mut pass, preview, rain, lighting.as_ref())?;
             }
             if let Some(particles) = effects.particles.filter(|_| !refract) {
-                particles.draw(&mut pass, None)?;
+                particles.draw(&mut pass, sprites, None)?;
             }
         }
         if refract {
             let yaw = [world_sin, world_cos];
-            let mut cache = self
+            let mut cache = passes
                 .refraction
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -872,7 +965,7 @@ impl SceneRenderer {
             });
             let ghost_pass = (!ghosts.is_empty()).then(|| {
                 let pass = ghost_pass.get_or_insert_with(|| {
-                    ghosts::GhostPass::new(device, preview, &snapshot.layout)
+                    ghosts::GhostPass::new(sampled, preview, &snapshot.layout)
                 });
                 let view = ghosts::View {
                     camera,
@@ -880,7 +973,7 @@ impl SceneRenderer {
                     linear: gamma.is_some(),
                     bloom: bloom.is_some(),
                 };
-                pass.prepare((device, queue), &ghosts, view);
+                pass.prepare((sampled, queue), &ghosts, view);
                 pass
             });
             let cube = probe
@@ -890,8 +983,9 @@ impl SceneRenderer {
                 None
             } else {
                 let cube = cube.context("missing pool reflection probe")?;
-                let pass = pool_pass
-                    .get_or_insert_with(|| pools::PoolPass::new(device, preview, &snapshot.layout));
+                let pass = pool_pass.get_or_insert_with(|| {
+                    pools::PoolPass::new(sampled, preview, &snapshot.layout)
+                });
                 let view = pools::View {
                     camera,
                     toward_sun: direction,
@@ -910,14 +1004,14 @@ impl SceneRenderer {
             } else {
                 let cube = cube.context("missing indicator reflection probe")?;
                 let pass = indicator_pass.get_or_insert_with(|| {
-                    indicator::IndicatorPass::new(device, preview, &snapshot.layout, draws.len())
+                    indicator::IndicatorPass::new(sampled, preview, &snapshot.layout, draws.len())
                 });
                 pass.prepare((device, queue), draws, (camera, direction, yaw))?;
                 Some((pass, cube))
             };
             let fluid_pass = if fluids {
                 if fluid_pass.is_none() {
-                    let gpu = (device, queue);
+                    let gpu = (sampled, queue);
                     *fluid_pass = Some(particles::fluid::FluidPass::new(
                         gpu,
                         preview,
@@ -933,8 +1027,8 @@ impl SceneRenderer {
             let background = snapshot.take(device, &mut encoder, color.texture());
             let mut pass = scene_pass(
                 &mut encoder,
-                color,
-                &target.depth,
+                (drawn, resolved),
+                depth,
                 "Actor slot effects",
                 None,
                 StoreOp::Discard,
@@ -956,7 +1050,7 @@ impl SceneRenderer {
                     cube,
                     snapshot: background,
                 });
-                particles.draw(&mut pass, fluid.as_ref())?;
+                particles.draw(&mut pass, sprites, fluid.as_ref())?;
             }
         }
         if let Some(particles) = effects.particles {
@@ -1187,7 +1281,7 @@ pub(super) fn color_pass<'a>(
 ) -> RenderPass<'a> {
     scene_pass(
         encoder,
-        color,
+        (color, None),
         depth,
         label,
         Some(clear),
@@ -1196,9 +1290,11 @@ pub(super) fn color_pass<'a>(
     )
 }
 
+/// `resolved` takes the mean of the samples of `color`, which then last as long
+/// as the depth.
 fn scene_pass<'a>(
     encoder: &'a mut CommandEncoder,
-    color: &TextureView,
+    (color, resolved): (&TextureView, Option<&TextureView>),
     depth: &TextureView,
     label: &str,
     clear: Option<Color>,
@@ -1213,10 +1309,14 @@ fn scene_pass<'a>(
         color_attachments: &[Some(RenderPassColorAttachment {
             view: color,
             depth_slice: None,
-            resolve_target: None,
+            resolve_target: resolved,
             ops: Operations {
                 load: clear.map_or(LoadOp::Load, LoadOp::Clear),
-                store: StoreOp::Store,
+                store: if resolved.is_some() {
+                    keep_depth
+                } else {
+                    StoreOp::Store
+                },
             },
         })],
         depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
@@ -1247,7 +1347,7 @@ enum Faded<'a> {
 
 #[derive(Clone, Copy)]
 enum BatchPass<'a> {
-    DropShadow,
+    DropShadow(&'a SurfacePipelines),
     Material(
         &'a MaterialPipelines,
         Option<&'a TerrainBloomPipelines>,
@@ -1255,6 +1355,7 @@ enum BatchPass<'a> {
         Option<[&'a RenderPipeline; 3]>,
     ),
     Mirror {
+        pipelines: &'a SurfacePipelines,
         probe: Option<&'a GpuCube>,
         preserve_alpha: bool,
     },
@@ -1339,11 +1440,17 @@ fn draw_batches_with_casters(
                     ),
                 );
             }
-            BatchPass::DropShadow => preview.draw_drop_shadows(pass, mesh, parts, instances),
+            BatchPass::DropShadow(pipelines) => {
+                preview.draw_drop_shadows(pass, pipelines, (mesh, parts, instances));
+            }
             BatchPass::Mirror {
+                pipelines,
                 probe,
                 preserve_alpha,
-            } => preview.draw_mirrors(pass, mesh, parts, instances, probe, preserve_alpha),
+            } => {
+                let draw = (mesh, parts, instances);
+                preview.draw_mirrors(pass, pipelines, draw, probe, preserve_alpha);
+            }
             BatchPass::SceneMirror {
                 probe,
                 glass,

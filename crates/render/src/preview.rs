@@ -11,12 +11,12 @@ mod shadows;
 mod view;
 
 pub use gpu::{
-    mirror_view, BakedLightPart, BurntFloor, BurntMaterial, BurntVertex, CaptureLight,
-    EmissionPart, FullBrightPart, GhostFrame, GhostMaterial, GhostSurface, GlassSight, GpuCube,
-    GpuFarTerrainAtlas, GpuImage, GpuMaterials, GpuMesh, HeadDraw, HeadLights, HeadPipeline,
-    IndicatorDraw, Influence, InstanceBatch, InstanceBuffer, InteriorLightmapPart, LightmapUse,
-    MirrorGlass, MirrorMode, ObjectLamp, OccultSurface, OrbitCamera, PartLighting, ParticleBlend,
-    ParticleFluid, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
+    mirror_view, supported_samples, BakedLightPart, BurntFloor, BurntMaterial, BurntVertex,
+    CaptureLight, EmissionPart, FullBrightPart, GhostFrame, GhostMaterial, GhostSurface,
+    GlassSight, GpuCube, GpuFarTerrainAtlas, GpuImage, GpuMaterials, GpuMesh, HeadDraw, HeadLights,
+    HeadPipeline, IndicatorDraw, Influence, InstanceBatch, InstanceBuffer, InteriorLightmapPart,
+    LightmapUse, MirrorGlass, MirrorMode, ObjectLamp, OccultSurface, OrbitCamera, PartLighting,
+    ParticleBlend, ParticleFluid, ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite,
     ParticleVelocityBasis, PendingSceneTiming, PickSample, PickedGeometry, PlantDraw,
     PlantInstances, PlantMesh, PlantPart, PlantVertex, PoolMaterial, PoolMaterialSource,
     PortraitProgram, PortraitSurface, PrecipitationDraw, PreparedTerrainShadow, PreviewRenderer,

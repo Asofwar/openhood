@@ -1,7 +1,7 @@
 //! The atlas is a multiplicative decal, never a diffuse color or a depth caster.
 use super::{
     material_binding, vertex_layouts, GpuMaterials, GpuMesh, InstanceDraw, PreparedMesh,
-    PreviewRenderer, COLOR, DEPTH,
+    PreviewRenderer, SampledDevice, SurfacePipelines, COLOR, DEPTH,
 };
 use wgpu::*;
 
@@ -11,7 +11,7 @@ pub(super) struct Part {
 }
 
 pub(super) fn pipeline(
-    device: &Device,
+    device: &SampledDevice<'_>,
     view: &BindGroupLayout,
     material: &BindGroupLayout,
     camera: &BindGroupLayout,
@@ -100,14 +100,13 @@ impl PreviewRenderer {
     pub(super) fn draw_drop_shadows(
         &self,
         pass: &mut RenderPass<'_>,
-        mesh: &GpuMesh,
-        parts: Option<&[usize]>,
-        instances: InstanceDraw,
+        pipelines: &SurfacePipelines,
+        (mesh, parts, instances): (&GpuMesh, Option<&[usize]>, InstanceDraw),
     ) {
         if mesh.drop_shadows.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.drop_shadow);
+        pass.set_pipeline(&pipelines.drop_shadow);
         pass.set_bind_group(2, &self.mirrors.camera, &[]);
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);

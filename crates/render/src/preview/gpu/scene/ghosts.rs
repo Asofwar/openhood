@@ -1,6 +1,7 @@
 //! Ghosts and holograms. Their surfaces are drawn after everything mixed with
 //! the scene, write depth like solid ones and show a tinted, slightly bent copy
 //! of the scene inside a bright rim. Only the rim takes part in the bloom.
+use super::super::samples::SampledDevice;
 use super::{vertex_layouts, CameraView, GpuMesh, PreviewRenderer, SimParts, COLOR, DEPTH};
 use crate::preview::{GpuImage, PreparedTexture, Skinning, Vertex};
 use bytemuck::{Pod, Zeroable};
@@ -248,7 +249,11 @@ pub(super) struct GhostPass {
 }
 
 impl GhostPass {
-    pub fn new(device: &Device, preview: &PreviewRenderer, snapshot: &BindGroupLayout) -> Self {
+    pub fn new(
+        device: &SampledDevice<'_>,
+        preview: &PreviewRenderer,
+        snapshot: &BindGroupLayout,
+    ) -> Self {
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Ghost surfaces"),
             source: ShaderSource::Wgsl(
@@ -324,7 +329,12 @@ impl GhostPass {
         }
     }
 
-    fn pipeline(&self, device: &Device, surface: GhostSurface, two_sided: bool) -> RenderPipeline {
+    fn pipeline(
+        &self,
+        device: &SampledDevice<'_>,
+        surface: GhostSurface,
+        two_sided: bool,
+    ) -> RenderPipeline {
         let [vertices, instances, _] = vertex_layouts(false);
         let eyes = surface == GhostSurface::Eyes;
         let rest = eyes.then_some(VertexBufferLayout {
@@ -370,7 +380,7 @@ impl GhostPass {
 
     pub fn prepare(
         &mut self,
-        (device, queue): (&Device, &Queue),
+        (device, queue): (&SampledDevice<'_>, &Queue),
         ghosts: &[(&GpuMesh, &Ghost)],
         view: View<'_>,
     ) {

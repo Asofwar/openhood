@@ -3,7 +3,7 @@ use std::{
     sync::{Mutex, OnceLock, PoisonError},
 };
 
-use super::super::{particle_jet, precipitation, sea};
+use super::super::{particle_jet, precipitation, samples::SampledDevice, sea};
 use super::gamma::GammaBlit;
 use super::occults::{OccultSurface, SURFACES};
 use super::plants::PlantPipelines;
@@ -261,7 +261,7 @@ struct DiffuseLighting {
 }
 
 impl Resources {
-    pub fn new(device: &Device, preview: &PreviewRenderer, resolution: u32) -> Self {
+    pub fn new(device: &SampledDevice<'_>, preview: &PreviewRenderer, resolution: u32) -> Self {
         let atlas = shadow_texture(device, "Lot shadow depth maps", resolution, CASCADES as u32);
         let lighting_bindings = LightingBindings::new(device, &atlas);
         let lighting_buffer = uniform(
@@ -613,7 +613,7 @@ impl Resources {
     }
 
     /// Makes the pipelines of occult Sims for the first of them.
-    pub fn prepare_occults(&self, device: &Device, preview: &PreviewRenderer) {
+    pub fn prepare_occults(&self, device: &SampledDevice<'_>, preview: &PreviewRenderer) {
         let make = |blend: Option<BlendState>, stencil: StencilState| {
             SURFACES.map(|surface| {
                 let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -661,7 +661,7 @@ impl Resources {
         precipitation::Precipitation::new(device, cover, rain)
     }
 
-    pub fn sky(&self, device: &Device) -> &SkyPass {
+    pub fn sky(&self, device: &SampledDevice<'_>) -> &SkyPass {
         self.sky.get_or_init(|| SkyPass::new(device))
     }
 
@@ -997,7 +997,7 @@ fn meteor_pipeline(
 }
 
 fn scene_pipelines(
-    device: &Device,
+    device: &SampledDevice<'_>,
     layout: &PipelineLayout,
     shader: &ShaderModule,
     entry: &str,
@@ -1044,7 +1044,7 @@ fn scene_pipelines(
 }
 
 pub(super) fn scene_pipeline(
-    device: &Device,
+    device: &SampledDevice<'_>,
     layout: &PipelineLayout,
     shader: &ShaderModule,
     (entry, vertex): (&str, &str),

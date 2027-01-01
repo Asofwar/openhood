@@ -1,4 +1,5 @@
 //! Refractive model parts on actor slots share one snapshot of the lit scene.
+use super::super::samples::SampledDevice;
 use super::{vertex_layouts, CameraView, GpuCube, GpuMesh, PreviewRenderer, COLOR, DEPTH};
 use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
@@ -72,7 +73,7 @@ pub(super) struct IndicatorPass {
 
 impl IndicatorPass {
     pub fn new(
-        device: &Device,
+        device: &SampledDevice<'_>,
         preview: &PreviewRenderer,
         snapshot: &BindGroupLayout,
         count: usize,
