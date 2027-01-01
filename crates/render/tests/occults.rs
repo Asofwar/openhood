@@ -31,8 +31,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Result<Self> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        #[cfg(windows)]
-        {
+        if cfg!(windows) {
             descriptor.backends = wgpu::Backends::DX12;
         }
         let gpu = wgpu::Instance::new(descriptor);
