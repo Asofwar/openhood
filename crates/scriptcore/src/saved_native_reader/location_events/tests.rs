@@ -883,6 +883,48 @@ fn the_lamps_outdoors_on_the_lots_round_a_lot_are_listed() -> anyhow::Result<()>
     Ok(())
 }
 
+/// The original draws the lamps of the whole town into the ground.
+#[test]
+fn the_ground_takes_the_lamps_of_every_other_lot() -> anyhow::Result<()> {
+    use crate::model_frame::{oh_saved_visit_ground_lights_v1 as visit, LotLightV1};
+    extern "system" fn collect(context: *mut std::ffi::c_void, light: *const LotLightV1) {
+        // SAFETY: both pointers are valid during the call of `seen`.
+        #[allow(unsafe_code)]
+        let (guids, light) = unsafe { (&mut *context.cast::<Vec<u64>>(), &*light) };
+        guids.push(light.guid);
+    }
+    let seen = || {
+        let mut guids = Vec::<u64>::new();
+        let count = visit(LOT, Some(collect), (&mut guids as *mut Vec<u64>).cast());
+        assert_eq!(usize::try_from(count), Ok(guids.len()));
+        guids
+    };
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([1, 2, 3, 4, 5].map(lamp))?;
+    let occluder = Tgi {
+        instance: LITE.instance + 1,
+        ..LITE
+    };
+    with(|reader| {
+        reader.lites = vec![(5, occluder), (4, LITE), (3, LITE), (2, LITE), (1, LITE)];
+        reader.grounding.get_mut().insert(LITE, true);
+        reader.grounding.get_mut().insert(occluder, false);
+        // The open lot has its own list and so have the streets.
+        reader.locations.insert(1, placed(LOT, 0, 0));
+        reader.locations.insert(2, SavedPlacedLocation::outside(0));
+        reader.world.set_saved_position(3, [5000., 0., 1.]);
+        reader.locations.insert(3, placed(OTHER, 0, 7));
+        reader.locations.insert(4, placed(OTHER, 1, 0));
+        reader.locations.insert(5, placed(OTHER, 0, 0));
+    });
+    assert_eq!(seen(), [3], "far away and in a room");
+    with(|reader| reader.locations.insert(4, placed(OTHER, 0, 0)));
+    assert_eq!(seen(), [3, 4]);
+    with(|reader| reader.locations.insert(3, placed(LOT, 0, 0)));
+    assert_eq!(seen(), [4]);
+    Ok(())
+}
+
 /// Without it the rooms of a loaded save would stay dark.
 #[test]
 fn the_light_resource_of_a_saved_lamp_comes_from_its_placement() -> anyhow::Result<()> {

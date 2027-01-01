@@ -707,9 +707,9 @@ const GROUND_SHARE: f32 = 0.2;
 /// The kind of a light that reaches the ground.
 const GROUND_KIND: u32 = 11;
 
-/// The lamps that light the ground: those of their own kind on the ground floor.
-fn ground_lamps(objects: &[PlacedLights]) -> Vec<GroundLamp> {
-    (objects.iter().filter(|object| object.level == 0))
+/// The lights of `objects` that are for the ground.
+fn ground_lamps<'a>(objects: impl Iterator<Item = &'a PlacedLights>) -> Vec<GroundLamp> {
+    objects
         .flat_map(|object| &object.lights)
         .filter(|entry| entry.light.state.kind == GROUND_KIND)
         .map(|entry| GroundLamp {
@@ -734,12 +734,23 @@ pub(in crate::lot_data) struct LiveLights {
     shown: Option<Vec<LiveLight>>,
     /// Game hour of that state.
     hour: f32,
+    /// The lamps on the ground floor of the open lot that light the ground.
     ground: Vec<GroundLamp>,
+    /// The other lamps of the town that do, once they are known.
+    town_ground: Option<TownGround>,
     /// The lamps outside every lot, those outdoors on other lots and the
     /// dimmers they have.
     town: Vec<LiveLight>,
     town_dimmers: BTreeMap<u64, f32>,
     outdoors: OutdoorLights,
+}
+
+/// The lamps outside the open lot that light the ground.
+#[derive(Clone, Default)]
+struct TownGround {
+    shown: Vec<LiveLight>,
+    dimmers: BTreeMap<u64, f32>,
+    lamps: Vec<GroundLamp>,
 }
 
 /// The lights outdoors, which reach the objects there.
@@ -782,6 +793,7 @@ impl LiveLights {
             shown: None,
             hour: NOON.hour,
             ground: Vec::new(),
+            town_ground: None,
             town: Vec::new(),
             town_dimmers: BTreeMap::new(),
             outdoors: OutdoorLights::default(),
@@ -792,9 +804,31 @@ impl LiveLights {
         &self.outdoors
     }
 
-    /// The lamps that light the ground of the lot.
-    pub(in crate::lot_data) fn ground(&self) -> &[GroundLamp] {
-        &self.ground
+    /// The lamps of the whole town that light the ground, or `None` while only
+    /// those of the open lot are known.
+    pub(in crate::lot_data) fn ground(&self) -> Option<impl Iterator<Item = &GroundLamp>> {
+        let town = self.town_ground.as_ref()?;
+        Some(self.ground.iter().chain(&town.lamps))
+    }
+
+    /// Takes the lamps outside the open lot that light the ground.
+    pub(in crate::lot_data) fn show_ground(
+        &mut self,
+        now: &[LiveLight],
+        installed: impl FnMut(Tgi) -> Lookup,
+    ) {
+        let old = self.town_ground.take();
+        if old.as_ref().is_some_and(|old| old.shown == now) {
+            self.town_ground = old;
+            return;
+        }
+        let before = old.unwrap_or_default().dimmers;
+        let (placed, dimmers) = self.place_all(now, &before, installed);
+        self.town_ground = Some(TownGround {
+            shown: now.to_vec(),
+            dimmers,
+            lamps: ground_lamps(placed.iter()),
+        });
     }
 
     /// Lists `now` in the rooms of `job`. The game hour tells whether it is the
@@ -830,14 +864,15 @@ impl LiveLights {
         if self.shown.is_some() {
             self.list(job, &mut installed);
         }
+        self.town_ground = old.town_ground;
         self.town = old.town;
         self.town_dimmers = old.town_dimmers;
         self.list_town(installed);
     }
 
-    /// Takes the lamps outside every lot and outdoors on other lots. They light only what stands outdoors:
-    /// the ground has their light in the maps of the world. Returns how many
-    /// lights they have, or `None` while nothing changed.
+    /// Takes the lamps outside every lot and outdoors on other lots, which light
+    /// what stands outdoors. Returns how many lights they have, or `None` while
+    /// nothing changed.
     pub(in crate::lot_data) fn show_town(
         &mut self,
         now: &[LiveLight],
@@ -920,7 +955,7 @@ impl LiveLights {
         let (placed, dimmers) =
             self.place_all(shown.as_deref().unwrap_or_default(), &before, installed);
         (self.shown, self.dimmers) = (shown, dimmers);
-        self.ground = ground_lamps(&placed);
+        self.ground = ground_lamps(placed.iter().filter(|object| object.level == 0));
         let sun = LightingSun {
             hour: self.hour,
             ..NOON
@@ -1300,7 +1335,25 @@ mod tests {
             color: [0.2, 0.4, 0.6],
             strength: 0.1,
         };
-        assert_eq!(lamps.ground(), [lamp]);
+        assert!(lamps.ground().is_none(), "the town is not known yet");
+        // The engine picks these, so their floor does not matter here.
+        let street = LiveLight {
+            lite: key(2),
+            level: 1,
+            ..live(31, 40.5)
+        };
+        let indoors = live(32, 50.5);
+        lamps.show_ground(&[street, indoors], |_| Lookup::Found(both.clone()));
+        let places = |lamps: &LiveLights| -> Vec<_> {
+            (lamps.ground().unwrap().map(|lamp| lamp.position[0])).collect()
+        };
+        assert_eq!(lamps.ground().unwrap().next(), Some(&lamp));
+        assert_eq!(places(&lamps), [0.5, 40.5]);
+        let (mut job, mut rebuilt) = open_lot();
+        rebuilt.follow(lamps, &mut job, |_| Lookup::Found(both.clone()));
+        assert_eq!(places(&rebuilt), [0.5, 40.5]);
+        rebuilt.show_ground(&[], |_| Lookup::Missing);
+        assert_eq!(places(&rebuilt), [0.5]);
     }
 
     #[test]
@@ -1334,7 +1387,7 @@ mod tests {
         let home = [live(21, 0.5), live(22, 5.)];
         lamps.show((&home, 21.), &mut job, missing);
         job.settle();
-        let (ground, change) = (lamps.ground().to_vec(), lamps.outdoors().change);
+        let (ground, change) = (lamps.ground.clone(), lamps.outdoors().change);
         let owners = |lamps: &LiveLights, x| -> Vec<_> {
             let near = lamps.outdoors().near([x, 1., 0.]);
             near.map(|light| light.state.owner.unwrap()).collect()
@@ -1356,7 +1409,7 @@ mod tests {
         assert_eq!(owners(&lamps, 40.), [22, 31]);
         assert_eq!(owners(&lamps, -33.), [22, 32]);
         assert_eq!(owners(&lamps, 200.), [22]);
-        assert_eq!(lamps.ground(), ground);
+        assert_eq!(lamps.ground, ground);
         assert!(job.settled(), "no room takes their light");
 
         assert_eq!(lamps.show_town(&town, missing), None);

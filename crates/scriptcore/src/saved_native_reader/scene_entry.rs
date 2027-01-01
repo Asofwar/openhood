@@ -7,7 +7,10 @@ use std::{
 
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::lot::rooms::{classification_key, ExteriorRooms};
+use oh_formats::{
+    lights::ObjectLights,
+    lot::rooms::{classification_key, ExteriorRooms},
+};
 use oh_world::native_objects::{appearance::TRANSPARENT, NativeGroupFrame, NativeTransform};
 
 use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READERS};
@@ -612,22 +615,78 @@ fn keep_near_lites(reader: &mut Reader) {
     }
 }
 
+/// The lamps of other lots that light the ground.
+pub(super) struct GroundLites {
+    lot: u64,
+    /// The revision of the locations and the count of created objects.
+    seen: (u64, usize),
+    lites: Vec<(u64, Tgi)>,
+}
+
+/// The lamps on the ground floor of every other lot with a light for the
+/// ground, as they are now. The original asks neither for their room nor for
+/// the distance: it draws the light of the whole town into the ground.
+pub(crate) fn ground_lights(lot: u64) -> Option<Vec<LotLightV1>> {
+    let held = crate::user_tools::input::preview_target();
+    let mut readers = READERS.lock().ok()?;
+    let Some(reader) = &mut readers.active else {
+        return Some(Vec::new());
+    };
+    keep_ground_lites(reader, lot);
+    let reader = &*reader;
+    let lites = reader.ground_lites.iter().flat_map(|ground| &ground.lites);
+    let rows = lites.filter_map(|&(guid, lite)| {
+        let on = location(reader, guid)?.lot;
+        light_row(reader, held, on, (guid, lite))
+    });
+    Some(rows.collect())
+}
+
+fn keep_ground_lites(reader: &mut Reader, lot: u64) {
+    let seen = (reader.locations.revision(), reader.dynamic.len());
+    let kept = |ground: &GroundLites| ground.lot == lot && ground.seen == seen;
+    if reader.ground_lites.as_ref().is_some_and(kept) {
+        return;
+    }
+    let other = |guid| {
+        let at = location(reader, guid);
+        at.is_some_and(|at| at.lot != 0 && at.lot != lot && at.level == 0)
+    };
+    let created = reader.dynamic.iter();
+    let created = created.filter_map(|(&guid, object)| Some((guid, object.lite?)));
+    let mut lites: Vec<_> = (reader.lites.iter().copied().chain(created))
+        .filter(|&(guid, lite)| other(guid) && lights_ground(reader, lite))
+        .filter_map(|(guid, lite)| Some((reader.world.handle_for_guid(guid)?, guid, lite)))
+        .collect();
+    lites.sort_unstable();
+    let lites = lites.into_iter().map(|(_, guid, lite)| (guid, lite));
+    let lites = lites.collect();
+    reader.ground_lites = Some(GroundLites { lot, seen, lites });
+}
+
 /// Most objects of a town only have occluders. What cannot be read stays listed.
 fn shines(reader: &Reader, lite: Tgi) -> bool {
-    *(reader.shining.borrow_mut().entry(lite)).or_insert_with(|| {
-        let read = |key| crate::resources::installed_bytes(key).ok().flatten();
-        // The window looks under the same two groups.
-        let group = lite.group ^ 0x0800_0000;
-        let other = (lite.group >> 28 == 0).then_some(Tgi { group, ..lite });
-        let bytes = read(lite).or_else(|| read(other?));
-        bytes.map_or(true, |bytes| has_lights(&bytes))
+    *(reader.shining.borrow_mut().entry(lite))
+        .or_insert_with(|| lights_of(lite).map_or(true, |lite| !lite.lights.is_empty()))
+}
+
+/// Whether an object has a light of the kind that reaches the ground.
+fn lights_ground(reader: &Reader, lite: Tgi) -> bool {
+    const GROUND_KIND: u32 = 11;
+    *(reader.grounding.borrow_mut().entry(lite)).or_insert_with(|| {
+        let ground = |lite: ObjectLights| lite.lights.iter().any(|l| l.kind == GROUND_KIND);
+        lights_of(lite).is_some_and(ground)
     })
 }
 
-fn has_lights(bytes: &[u8]) -> bool {
-    let graph = oh_formats::rcol::parse(bytes).ok();
-    let lite = graph.and_then(|graph| oh_formats::lights::parse_lights(&graph).ok());
-    lite.map_or(true, |lite| !lite.lights.is_empty())
+fn lights_of(lite: Tgi) -> Option<ObjectLights> {
+    let read = |key| crate::resources::installed_bytes(key).ok().flatten();
+    // The window looks under the same two groups.
+    let group = lite.group ^ 0x0800_0000;
+    let other = (lite.group >> 28 == 0).then_some(Tgi { group, ..lite });
+    let bytes = read(lite).or_else(|| read(other?))?;
+    let graph = oh_formats::rcol::parse(&bytes).ok()?;
+    oh_formats::lights::parse_lights(&graph).ok()
 }
 
 fn axes(pose: &NativeTransform) -> [[f32; 3]; 4] {

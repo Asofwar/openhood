@@ -2625,6 +2625,19 @@ impl OpenLot {
         })
     }
 
+    /// Lights the ground with the lamps outside every lot and those on the
+    /// ground floor of all other lots, all of them in each call. Until the first
+    /// call the ground shows the light stored with the world.
+    pub fn set_ground_lights(&mut self, lights: &[LiveLight]) {
+        let Some(lamps) = &mut self.lamps else {
+            return;
+        };
+        let vfs = self.assets.vfs();
+        lamps.show_ground(lights, |key| {
+            installed::room_lights::installed_lights(vfs, key)
+        });
+    }
+
     /// Reports whether the selected lot's room lighting has been built.
     pub fn lot_lighting_readiness(&self) -> LotDetailStatus {
         self.lot_lighting

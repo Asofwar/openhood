@@ -1,7 +1,8 @@
 //! The light of the lamps on the ground at night.
 //!
-//! The world stores one map per tile of 256 m with the light of its street
-//! lamps. The lamps of the open lot are added to it, as the game does.
+//! The world stores one map per tile of 256 m with the light of its lamps. The
+//! game draws the maps of the near ground anew from black with the lamps of the
+//! whole town as they are now, so a lamp that is sold leaves no light behind.
 
 use std::{sync::Arc, thread::JoinHandle};
 
@@ -35,9 +36,13 @@ pub(super) struct GroundLight {
     origin: [f32; 3],
     axes: [[f32; 2]; 2],
     tiles: Arc<[Tile]>,
+    /// All lamps of the town in the lot frame.
     lamps: Vec<GroundLamp>,
-    /// Those of the maps on screen or being drawn.
-    drawn: Vec<GroundLamp>,
+    /// Those that reach a tile, in the world.
+    reaching: Vec<GroundLamp>,
+    /// Those of the maps on screen or being drawn. `None` while the stored maps
+    /// are on screen.
+    drawn: Option<Vec<GroundLamp>>,
     /// Frames left until the lamps count as settled.
     quiet: u32,
     drawing: Option<JoinHandle<Vec<LitMaps>>>,
@@ -63,7 +68,8 @@ impl GroundLight {
             axes: ground.lot_axes,
             tiles,
             lamps: Vec::new(),
-            drawn: Vec::new(),
+            reaching: Vec::new(),
+            drawn: None,
             quiet: 0,
             drawing: None,
         })
@@ -74,7 +80,13 @@ impl GroundLight {
     fn follow(&mut self, lamps: &[GroundLamp]) -> Result<Vec<LitMaps>> {
         if self.lamps != lamps {
             self.lamps = lamps.to_vec();
-            self.quiet = QUIET_FRAMES;
+            let mut reaching = self.in_world(lamps);
+            reaching.retain(|lamp| self.tiles.iter().any(|tile| tile.reached(&[*lamp])));
+            if self.reaching != reaching {
+                self.reaching = reaching;
+                // The stored light is not that of now: the first maps do not wait.
+                self.quiet = self.drawn.as_ref().map_or(0, |_| QUIET_FRAMES);
+            }
         }
         if let Some(drawing) = self.drawing.take() {
             if !drawing.is_finished() {
@@ -86,13 +98,15 @@ impl GroundLight {
                 .map_err(|_| anyhow::anyhow!("drawing the light on the ground failed"));
         }
         self.quiet = self.quiet.saturating_sub(1);
-        if self.quiet == 0 && self.drawn != self.lamps {
-            let (tiles, lamps) = (self.tiles.clone(), self.in_world(&self.lamps));
-            let before = self.in_world(&self.drawn);
+        if self.quiet == 0 && self.drawn.as_ref() != Some(&self.reaching) {
+            let (tiles, lamps) = (self.tiles.clone(), self.reaching.clone());
+            let before = self.drawn.clone();
             let work = move || {
+                // Every tile shows light at first: that of the world file.
+                let was_lit = |tile: &Tile| before.as_ref().is_none_or(|old| tile.reached(old));
                 (0..)
                     .zip(tiles.iter())
-                    .filter(|(_, tile)| tile.reached(&lamps) || tile.reached(&before))
+                    .filter(|(_, tile)| tile.reached(&lamps) || was_lit(tile))
                     .map(|(layer, tile)| (layer, tile.light(&lamps)))
                     .collect()
             };
@@ -100,7 +114,7 @@ impl GroundLight {
             match std::thread::Builder::new().spawn(work) {
                 Ok(drawing) => {
                     self.drawing = Some(drawing);
-                    self.drawn.clone_from(&self.lamps);
+                    self.drawn = Some(self.reaching.clone());
                 }
                 Err(_) => self.quiet = QUIET_FRAMES,
             }
@@ -141,7 +155,7 @@ impl Tile {
         lamps.iter().any(reached)
     }
 
-    /// The maps of the tile with the light of `lamps`, which stand in the world.
+    /// The maps of the tile with the light of `lamps` alone, which stand in the world.
     fn light(&self, lamps: &[GroundLamp]) -> Vec<PreparedTexture> {
         let [width, depth] = self.maps[0].size.map(|side| side as usize);
         let metres = TILE_METRES / Vec2::new(width as f32, depth as f32);
@@ -162,7 +176,7 @@ impl Tile {
             }
         }
         let mut maps = self.maps.clone();
-        add(&mut maps, &sum);
+        store(&mut maps, &sum);
         maps
     }
 }
@@ -175,8 +189,9 @@ fn lamp_on_ground(toward: Vec3, normal: Vec3, lamp: &GroundLamp) -> Vec3 {
     Vec3::from_array(lamp.color) * near * cosine.clamp(0., 1.).sqrt()
 }
 
-/// Adds light to every size of a map. The smaller ones take the mean.
-fn add(maps: &mut [PreparedTexture], light: &[Vec3]) {
+/// Writes light into every size of a map. The smaller ones take the mean. The
+/// alpha stays as the world stored it.
+fn store(maps: &mut [PreparedTexture], light: &[Vec3]) {
     let Some([width, depth]) = maps.first().map(|map| map.size.map(|side| side as usize)) else {
         return;
     };
@@ -190,8 +205,8 @@ fn add(maps: &mut [PreparedTexture], light: &[Vec3]) {
                     .sum();
                 let mean = sum / (wide * deep) as f32 * 255.;
                 let texel = row * map.row_pitch as usize + column * 4;
-                for (channel, more) in map.data[texel..texel + 3].iter_mut().zip(mean.to_array()) {
-                    *channel = (f32::from(*channel) + more).round().min(255.) as u8;
+                for (channel, light) in map.data[texel..texel + 3].iter_mut().zip(mean.to_array()) {
+                    *channel = light.round().min(255.) as u8;
                 }
             }
         }
@@ -205,7 +220,11 @@ impl OpenLot {
         let (Some(ground), Some(lamps)) = (&mut self.ground_light, &self.lamps) else {
             return;
         };
-        let shown = ground.follow(lamps.ground()).and_then(|maps| {
+        let Some(lamps) = lamps.ground() else {
+            return;
+        };
+        let lamps: Vec<_> = lamps.copied().collect();
+        let shown = ground.follow(&lamps).and_then(|maps| {
             maps.iter().try_for_each(|(layer, maps)| {
                 self.terrain.update_world_light_map(queue, *layer, maps)
             })
@@ -243,7 +262,8 @@ mod tests {
                 heights: vec![20.; 257 * 257],
             }]),
             lamps: Vec::new(),
-            drawn: Vec::new(),
+            reaching: Vec::new(),
+            drawn: None,
             quiet: 0,
             drawing: None,
         }
@@ -259,7 +279,9 @@ mod tests {
 
     /// The maps that a quiet time and the thread bring.
     fn settle(ground: &mut GroundLight, lamps: &[GroundLamp]) -> Result<Vec<LitMaps>> {
-        for _ in 0..QUIET_FRAMES {
+        // The first maps are drawn at once.
+        let frames = ground.drawn.as_ref().map_or(1, |_| QUIET_FRAMES);
+        for _ in 0..frames {
             assert!(
                 ground.follow(lamps)?.is_empty(),
                 "waits for the last change"
@@ -278,7 +300,15 @@ mod tests {
     #[test]
     fn a_lamp_lights_the_ground_round_it_until_it_is_switched_off() -> Result<()> {
         let mut ground = ground();
-        assert!(settle(&mut ground, &[])?.is_empty());
+        // No lamp stands in the town any more: the stored light goes.
+        let black = [0, 0, 0, 77].repeat(256 * 256);
+        let sold = settle(&mut ground, &[])?;
+        assert_eq!(sold[0].1[0].data, black);
+        let far = GroundLamp {
+            position: [5000., 2., 0.],
+            ..lamp(0.8)
+        };
+        assert!(settle(&mut ground, &[far])?.is_empty(), "out of reach");
         let on = [lamp(0.8)];
         let shown = settle(&mut ground, &on)?;
         let [(0, maps)] = shown.as_slice() else {
@@ -287,18 +317,18 @@ mod tests {
         // The lot is turned: its X runs along the world's Z, its Z against X.
         let texel = |x: usize, z: usize| &maps[0].data[((z * 256) + x) * 4..][..4];
         // Below the lamp: 0.8 / 2² = 0.2 of the light.
-        assert_eq!(texel(38, 50), [61, 25, 255, 77]);
+        assert_eq!(texel(38, 50), [51, 25, 51, 77]);
         // Three metres aside: 0.8 / 13 by the root of 2 / √13.
-        assert_eq!(texel(41, 50), [22, 6, 255, 77]);
-        assert_eq!(texel(200, 200), [10, 0, 250, 77]);
-        assert!(maps[1].data[(25 * 128 + 19) * 4] > 40);
+        assert_eq!(texel(41, 50), [12, 6, 12, 77]);
+        assert_eq!(texel(200, 200), [0, 0, 0, 77]);
+        assert!(maps[1].data[(25 * 128 + 19) * 4] > 30);
         assert!(
             settle(&mut ground, &on)?.is_empty(),
             "nothing to do at rest"
         );
 
         let dark = settle(&mut ground, &[])?;
-        assert_eq!(dark[0].1[0].data, map(256).data, "the lamp is off again");
+        assert_eq!(dark[0].1[0].data, black, "the lamp is off again");
         Ok(())
     }
 

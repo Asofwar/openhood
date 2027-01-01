@@ -115,6 +115,23 @@ pub extern "system" fn oh_saved_visit_near_lights_v1(
     )
 }
 
+/// Every call is a complete snapshot of the lamps of all other lots that light
+/// the ground, without those outside every lot, in an order that stays.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_saved_visit_ground_lights_v1(
+    lot: u64,
+    sink: Option<LotLightSinkV1>,
+    context: *mut c_void,
+) -> i32 {
+    visit_lights(
+        crate::saved_native_reader::scene_entry::ground_lights(lot),
+        sink,
+        context,
+    )
+}
+
 #[cfg(native_stubs)]
 fn visit_lights(
     lights: Option<Vec<LotLightV1>>,
