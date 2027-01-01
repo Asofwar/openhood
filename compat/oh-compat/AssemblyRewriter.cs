@@ -169,6 +169,7 @@ namespace OpenHood.Compat
             bool sceneWaitAdapted = RedirectSceneWait(module, "GameUtils", "GameUtils_WaitForSceneReadiness",
                 "WaitForSceneReadiness");
             bool yieldCheckRedirected = RedirectYieldCheck(module);
+            bool finalizerQueueGuarded = GuardFinalizerQueue(module);
             bool enumHashRedirected = EnumSimpleHash.Redirect(module);
             bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
             bool captureRedirected = TaskFrameCapture.Rewrite(module, image, dependencies.Modules);
@@ -176,7 +177,7 @@ namespace OpenHood.Compat
                 && !fieldLookupRedirected && !inheritedLookupRedirected && !fieldListRedirected
                 && !checksumRedirected && !methodHandlesRedirected && !objectCreationRepaired
                 && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected && !roadPlacesRedirected && !soundCallbacksRedirected && !soundModifiersRedirected && !soundArraysRedirected
-                && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !yieldCheckRedirected && !enumHashRedirected && !continuationRedirected
+                && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !yieldCheckRedirected && !finalizerQueueGuarded && !enumHashRedirected && !continuationRedirected
                 && !captureRedirected)
                 return image;
 
@@ -218,6 +219,54 @@ namespace OpenHood.Compat
                 il.Create(OpCodes.Ret)
             })
                 il.InsertBefore(original, instruction);
+            return true;
+        }
+
+        // The original runs finalizers on the thread of the tasks, between two passes. Here they have
+        // a thread of their own, so an item could still be added to the list that DisposeAll walks.
+        // DisposeAll takes the list away first and then passes the lock once: an Enqueue that saw
+        // the old list has ended by then, and a later one sees the new list. The lock is not held
+        // while the items are disposed.
+        private static bool GuardFinalizerQueue(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "SimIFace")
+                return false;
+            var type = module.GetType("Sims3.SimIFace.FinalizerQueue");
+            if (type == null)
+                return false;
+            Func<string, int, MethodDefinition> find = (name, count) => type.Methods.SingleOrDefault(method =>
+                method.Name == name && !method.IsStatic && method.HasBody && method.Parameters.Count == count);
+            var enqueue = find("Enqueue", 1);
+            var dispose = find("DisposeAll", 0);
+            if (enqueue == null || dispose == null || enqueue.IsSynchronized)
+                return false;
+            var walk = dispose.Body.Instructions.SingleOrDefault(op => op.OpCode == OpCodes.Callvirt
+                && ((MethodReference)op.Operand).Name == "GetEnumerator");
+            // The list is loaded from a local variable right before the call.
+            var list = walk == null ? null : walk.Previous;
+            if (list == null || list.OpCode != OpCodes.Ldloc_0)
+                return false;
+            enqueue.IsSynchronized = true;
+            var monitorType = new TypeReference("System.Threading", "Monitor", module, module.TypeSystem.CoreLibrary);
+            Func<string, MethodReference> monitor = name =>
+            {
+                var method = new MethodReference(name, module.TypeSystem.Void, monitorType);
+                method.Parameters.Add(new ParameterDefinition(module.TypeSystem.Object));
+                return method;
+            };
+            var il = dispose.Body.GetILProcessor();
+            var first = il.Create(OpCodes.Ldarg_0);
+            foreach (var instruction in new[]
+            {
+                first,
+                il.Create(OpCodes.Call, monitor("Enter")),
+                il.Create(OpCodes.Ldarg_0),
+                il.Create(OpCodes.Call, monitor("Exit"))
+            })
+                il.InsertBefore(list, instruction);
+            foreach (var instruction in dispose.Body.Instructions)
+                if (instruction.Operand == list)
+                    instruction.Operand = first;
             return true;
         }
 
