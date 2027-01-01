@@ -294,6 +294,8 @@ impl Resources {
                     "\n",
                     include_str!("../scene.wgsl"),
                     "\n",
+                    include_str!("../eyes.wgsl"),
+                    "\n",
                     include_str!("occults.wgsl"),
                     "\n",
                     include_str!("../sea.wgsl"),
