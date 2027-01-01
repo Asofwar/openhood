@@ -17,6 +17,10 @@ struct DisplayMode {
 #[cfg(native_stubs)]
 static DISPLAY: Mutex<Option<DisplayMode>> = Mutex::new(None);
 
+/// The mode the scripts asked for last, which the next save keeps.
+#[cfg(native_stubs)]
+static CHOSEN: Mutex<Option<DisplayMode>> = Mutex::new(None);
+
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 pub(crate) mod video;
@@ -73,6 +77,83 @@ pub extern "system" fn oh_set_display_mode_v1(
             crate::windows::services::display_changed(values(old), values(new));
         }
     }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn choose_mode(width: u32, height: u32, refresh: u32, fullscreen: bool) {
+    *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(DisplayMode {
+        width,
+        height,
+        refresh,
+        fullscreen: u8::from(fullscreen),
+    });
+}
+
+/// The profile entries of the chosen mode. Without a choice the profile
+/// keeps its own.
+#[cfg(native_stubs)]
+fn chosen_mode() -> impl Iterator<Item = (String, String)> {
+    let chosen = *CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
+    chosen.into_iter().flat_map(|m| {
+        let size = format!("{} {} {}", m.width, m.height, m.refresh);
+        [
+            ("resolution".to_owned(), size),
+            ("fullscreen".to_owned(), m.fullscreen.to_string()),
+        ]
+    })
+}
+
+/// The full screen size `profile` starts with among the `modes` of the
+/// monitor, or `None` for a window.
+#[cfg(any(native_stubs, test))]
+fn start_size(profile: &str, modes: &[[u32; 3]]) -> Option<[u32; 2]> {
+    const DEFAULT: [u32; 2] = [1024, 768];
+    if property_value(Some(profile), "fullscreen", 0) == 0 {
+        return None;
+    }
+    let wanted = profile_entries(profile, "resolution")
+        .last()
+        .and_then(|text| {
+            let mut words = text.split_whitespace().map(str::parse::<u32>);
+            let mut number = || words.next()?.ok();
+            let (width, height, _refresh) = (number()?, number()?, number()?);
+            (width != 0 && height != 0).then_some([width, height])
+        });
+    let at_least = |height| {
+        let sizes = modes.iter().map(|&[w, h, _]| [w, h]);
+        sizes
+            .filter(|&[w, h]| w >= 1024 && h >= height)
+            .collect::<Vec<_>>()
+    };
+    let mut offered = at_least(768);
+    if offered.is_empty() {
+        offered = at_least(600);
+    }
+    let Some(&first) = offered.first() else {
+        // Nothing is known about the monitor.
+        return Some(wanted.unwrap_or(DEFAULT));
+    };
+    let listed = |size: &[u32; 2]| offered.contains(size);
+    let size = wanted.filter(listed).or(Some(DEFAULT).filter(listed));
+    Some(size.unwrap_or(first))
+}
+
+/// Read before the first window opens. It is not a request of the scripts,
+/// so nobody is asked to confirm the mode.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_start_display_v1() -> crate::ui_frame::UiControlV1 {
+    let modes = video::adapter().map_or(&[][..], |adapter| &adapter.modes);
+    let size = read_profile().and_then(|profile| start_size(&profile, modes));
+    size.map_or_else(Default::default, |[width, height]| {
+        crate::ui_frame::UiControlV1 {
+            width,
+            height,
+            fullscreen: 1,
+            ..Default::default()
+        }
+    })
 }
 
 /// The three by-reference integers precede a single I1 flag. With no
@@ -335,6 +416,34 @@ pub(crate) unsafe fn get_option(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_window_is_full_screen_only_if_the_profile_says_so() {
+        let modes = [
+            [800, 600, 60],
+            [1280, 720, 60],
+            [1280, 800, 60],
+            [1024, 768, 75],
+        ];
+        let start = |lines: &str, modes: &[[u32; 3]]| {
+            start_size(&format!("[Options]\r\n{lines}\r\n"), modes)
+        };
+        let full = "resolution = 1280 800 0\r\nfullscreen = 1";
+        assert_eq!(start(full, &modes), Some([1280, 800]));
+        assert_eq!(start(full, &[]), Some([1280, 800]));
+        assert_eq!(start("resolution = 1280 800 0", &modes), None);
+        let window = "resolution = 1280 800 0\r\nfullscreen = 0";
+        assert_eq!(start(window, &modes), None);
+        // Lower than the game allows, not offered, malformed and empty sizes.
+        for size in ["1280 720 60", "1920 1080 0", "1280 800", "0 0 0"] {
+            let profile = format!("resolution = {size}\r\nfullscreen = 1");
+            assert_eq!(start(&profile, &modes), Some([1024, 768]), "{size}");
+        }
+        assert_eq!(start("fullscreen = 1", &modes), Some([1024, 768]));
+        let others = [[1366, 768, 60], [1920, 1080, 60]];
+        assert_eq!(start(full, &others), Some([1366, 768]));
+        assert_eq!(start(full, &[[1024, 600, 60]]), Some([1024, 600]));
+    }
 
     #[cfg(native_stubs)]
     #[test]
