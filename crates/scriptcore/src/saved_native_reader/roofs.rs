@@ -27,6 +27,13 @@ pub(super) struct State {
     revision: u64,
 }
 
+impl State {
+    /// Changes with each edit of the roof.
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
 /// The roof tool and undo/redo call this after publishing their complete
 /// package replacement while the reader is still exclusively borrowed.
 /// Display preferences survive edits; the available story range follows

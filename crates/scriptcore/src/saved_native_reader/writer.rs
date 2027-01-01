@@ -296,6 +296,15 @@ pub(crate) fn load_yield(reader: u32, ordinal: i32) -> Option<(u32, Vec<u8>)> {
     bytes
 }
 
+/// The reader whose world is being saved.
+pub(super) fn saving() -> Option<u32> {
+    WRITERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .find_map(|writer| writer.reader)
+}
+
 /// Ownership of this descriptor spans the entire re-entrant managed save pass.
 pub(crate) struct Session(u32);
 

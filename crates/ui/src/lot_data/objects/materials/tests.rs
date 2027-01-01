@@ -240,6 +240,31 @@ fn a_material_state_brings_the_map_of_lit_windows_to_its_owner() -> Result<()> {
 }
 
 #[test]
+fn a_material_state_with_another_colour_makes_a_batch_of_its_own() -> Result<()> {
+    let mut pair = Pair::with(|lod| {
+        let wilted = oh_formats::rcol::DiffuseUse {
+            color: [0.5; 3],
+            cutoff: 0.,
+        };
+        lod.diffuse_uses.states = vec![(STATE, 0, Some(wilted))];
+    })?;
+    let mut states = |rows: &[(u64, u32)]| {
+        pair.objects.set_material_states(rows);
+        let frame = pair.frame(0, &[])?;
+        let keys = frame.groups.iter();
+        let keys = keys.map(|group| group.batch_key(&frame.models[&group.key]).material);
+        anyhow::Ok(keys.collect::<BTreeSet<_>>())
+    };
+    assert_eq!(states(&[])?, BTreeSet::from([None]));
+    assert_eq!(
+        states(&[(FIRST, STATE)])?,
+        BTreeSet::from([None, Some(STATE)])
+    );
+    assert_eq!(states(&[(FIRST, STATE + 1)])?, BTreeSet::from([None]));
+    Ok(())
+}
+
+#[test]
 fn a_material_state_turns_off_the_bright_part_of_its_owner() -> Result<()> {
     let mut pair = car()?;
     let mut lamps = |rows: &[(u64, u32)]| {

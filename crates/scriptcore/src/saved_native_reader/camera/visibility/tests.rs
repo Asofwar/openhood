@@ -2,7 +2,7 @@ use super::*;
 use crate::saved_camera::ManualCameraView;
 use crate::saved_native_reader::{
     camera::{
-        self, object_on_screen, openhood_set_manual_camera_v1, openhood_set_manual_camera_v2,
+        self, object_on_screen, openhood_set_manual_camera_v1, openhood_set_manual_camera_v3,
         set_position_and_target, tests::object,
     },
     can_post_load, SavedNativeReader, SavedPlacedLocation, READERS, TEST_WORLD,
@@ -269,9 +269,10 @@ fn manual_frame_is_atomic_and_preserves_the_script_pose() -> anyhow::Result<()> 
     let manual = ManualCameraView {
         pose,
         frustum: projection().frustum(pose, false, [0.; 2]).unwrap(),
+        raised: Default::default(),
     };
     // SAFETY: the setter borrows these stack values for this call only.
-    let publish = |view: &ManualCameraView| unsafe { openhood_set_manual_camera_v2(view) };
+    let publish = |view: &ManualCameraView| unsafe { openhood_set_manual_camera_v3(view) };
     assert_eq!(publish(&manual), 1);
     assert_eq!(camera::target(), pose.target);
     assert_eq!(camera::view(), None);
@@ -292,7 +293,7 @@ fn manual_frame_is_atomic_and_preserves_the_script_pose() -> anyhow::Result<()> 
     assert_eq!(camera::target(), pose.target);
     assert_eq!(object_on_screen(11), 0);
     assert_eq!(
-        unsafe { openhood_set_manual_camera_v2(std::ptr::null()) },
+        unsafe { openhood_set_manual_camera_v3(std::ptr::null()) },
         1
     );
     assert_eq!(camera::target(), CAMERA.target);

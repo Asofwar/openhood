@@ -240,10 +240,8 @@ pub(in crate::saved_native_reader) fn step(r: &mut Reader, transition: bool) {
     if r.camera_map || r.camera_travel.is_some() || transition || r.camera_follow.is_some() {
         return;
     }
-    if let Some(view) = r.applied_camera {
-        let delta = now.compose(tracking.prior.inverse());
-        super::super::camera::apply_pose(r, delta.point(view.eye), delta.point(view.target));
-    }
+    let delta = now.compose(tracking.prior.inverse());
+    super::super::camera::roof::carry(r, |p| delta.point(p));
 }
 
 #[cfg(test)]

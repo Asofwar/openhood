@@ -11,7 +11,7 @@ use glam::{Vec2, Vec3};
 use oh_formats::rcol::Mesh;
 use oh_render::preview::{PreparedMesh, Vertex};
 
-use super::{is_sidewalk, with_parts, CARRIAGEWAY_LIFT, SIDEWALK_LIFT};
+use super::{with_parts, CARRIAGEWAY_LIFT, PARTS, SIDEWALK, SIDEWALK_LIFT};
 
 /// Side of the squares that sort the triangles of the streets.
 const CELL: f32 = 8.;
@@ -64,7 +64,7 @@ impl<'a> Drape<'a> {
                     let Some(on_street) = Plane::new(street) else {
                         continue;
                     };
-                    let lift = if is_sidewalk(part) {
+                    let lift = if part % PARTS == SIDEWALK {
                         SIDEWALK_LIFT
                     } else {
                         CARRIAGEWAY_LIFT
@@ -280,6 +280,45 @@ mod tests {
         let mut away = land;
         away.translate([0., 0., 100.]);
         assert!(Drape::new(&street).over(&[away])?.is_none());
+        Ok(())
+    }
+
+    /// The asphalt goes on into a rounded corner without a step, and no land shows in the
+    /// step from there down to the sidewalk of the streets.
+    #[test]
+    fn a_rounded_corner_is_level_with_the_crossings() -> Result<()> {
+        let positions = [-20., 20.]
+            .into_iter()
+            .flat_map(|x| [-20., 20.].map(|z| [x, 0., z]))
+            .collect();
+        let land = land(positions, vec![0, 1, 2, 2, 1, 3])?;
+        let roads = Network {
+            nodes: vec![super::super::Node {
+                centre: Vec2::ZERO,
+                set: 0,
+                angle: 0.,
+                linked: [true; 4],
+            }],
+            roads: Vec::new(),
+            sets: Vec::new(),
+        };
+        let (street, _) =
+            build(&roads, &|_| 0., Frame::new([0.; 3], 0.), Vec2::ZERO)?.context("no junction")?;
+        let laid = Drape::new(&street)
+            .over(&[land])?
+            .context("no junction on the land")?;
+        for (part, lift) in [
+            (CROSSING, CARRIAGEWAY_LIFT),
+            (CORNER, CARRIAGEWAY_LIFT),
+            (SIDEWALK, SIDEWALK_LIFT),
+        ] {
+            assert!(!laid.parts[part].is_empty(), "{part}");
+            for index in laid.parts[part].clone() {
+                let vertex = &laid.vertices[laid.triangles[index as usize] as usize];
+                assert!((vertex.position[1] - lift).abs() < 1e-4, "{part}");
+            }
+        }
+        assert!((area(&laid, SIDEWALK) - area(&laid, CORNER)).abs() < 0.01);
         Ok(())
     }
 

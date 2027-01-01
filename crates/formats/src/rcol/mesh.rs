@@ -58,6 +58,8 @@ impl Blend {
         Some(match shader {
             super::PHONG_ALPHA_SHADER => Self::Alpha,
             super::GLASS_FOR_OBJECTS_SHADER => Self::Glass { diffuse },
+            // Its reflection is not drawn, so the pane is clear.
+            super::GLASS_FOR_RABBIT_HOLES_SHADER => Self::Glass { diffuse: [0.; 4] },
             super::ADDITIVE_SHADER => Self::Glow {
                 diffuse,
                 contour: 1.,
@@ -111,6 +113,34 @@ pub struct Emission {
     pub light: f32,
     /// What the map adds to the bloom besides its light.
     pub bloom: f32,
+}
+
+/// What a lit material makes of its diffuse map.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiffuseUse {
+    /// Linear factor of the map.
+    pub color: [f32; 3],
+    /// The surface has holes where the alpha of the map is lower. It is solid at zero.
+    pub cutoff: f32,
+}
+
+/// How the parts of a mesh use their diffuse maps, by default or in a named material state.
+#[derive(Clone, Debug, Default)]
+pub struct DiffuseUses {
+    pub parts: Vec<(usize, DiffuseUse)>,
+    /// Name of a state, a part and its use in that state, where it differs.
+    pub states: Vec<(u32, usize, Option<DiffuseUse>)>,
+}
+
+impl DiffuseUses {
+    /// None for a part of another shader or without a map.
+    pub fn part(&self, part: usize, state: Option<u32>) -> Option<DiffuseUse> {
+        let mut states = self.states.iter();
+        match states.find(|row| Some(row.0) == state && row.1 == part) {
+            Some(row) => row.2,
+            None => (self.parts.iter().find(|row| row.0 == part)).map(|row| row.1),
+        }
+    }
 }
 
 /// The parts of a mesh that glow, by default or in a named material state.
@@ -185,6 +215,8 @@ pub struct Mesh {
     pub blend_states: Vec<(u32, usize, Option<Blend>)>,
     /// Parts that glow in some material state.
     pub glow: Option<Box<Glow>>,
+    /// Factor and alpha test of the diffuse maps of lit parts.
+    pub diffuse_uses: DiffuseUses,
     /// DirtOverlay of each selected MATD, with trailing absences omitted.
     /// The broader texture lists include inactive named alternatives as well.
     pub part_overlays: Vec<Option<Tgi>>,
@@ -420,6 +452,12 @@ pub(super) fn decode(graph: &Rcol<'_>, data: &[u8]) -> Result<Mesh, Error> {
         if let Some(color) = material.surface.plain_color {
             mesh.plain_colors.push((mesh.parts.len(), color));
         }
+        let uses = &mut mesh.diffuse_uses;
+        uses.parts
+            .extend((material.surface.diffuse_use).map(|diffuse| (mesh.parts.len(), diffuse)));
+        let states = material.diffuse_states.iter();
+        uses.states
+            .extend(states.map(|&(name, diffuse)| (name, mesh.parts.len(), diffuse)));
         if let Some(blend) = material.surface.blend {
             mesh.blends.push((mesh.parts.len(), blend));
         }

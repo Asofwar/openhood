@@ -145,6 +145,8 @@ pub(crate) struct ColorLod {
     pub lit_room: Option<Box<rcol::LitRoom>>,
     /// Parts that glow in some material state.
     pub glow: Option<Box<rcol::Glow>>,
+    /// Factor and alpha test of the diffuse maps of lit parts.
+    pub diffuse_uses: rcol::DiffuseUses,
     pub colors: Vec<Vec<Tgi>>,
     pub fullbright_parts: Box<[Option<PartFullBright>]>,
     /// Name of a material state, a part and how it is drawn unlit in that state.
@@ -566,6 +568,7 @@ pub(crate) fn load_placed_geometry(
                 geometry_states,
                 lit_room: lod.mesh.lit_room,
                 glow: lod.mesh.glow,
+                diffuse_uses: lod.mesh.diffuse_uses,
                 colors,
                 fullbright_parts,
                 fullbright_states,
@@ -604,6 +607,7 @@ fn part_textures(
         Some(rcol::FLAT_MIRROR_SHADER) => Vec::new(),
         // A missing atlas cannot be replaced with the object's color preset.
         Some(rcol::DROP_SHADOW_SHADER) => textures(rcol::DROP_SHADOW_ATLAS).take(1).collect(),
+        Some(rcol::GLASS_FOR_RABBIT_HOLES_SHADER) => Vec::new(),
         // Neither has a place for the preset: without a map they are a plain colour.
         Some(rcol::GLASS_FOR_OBJECTS_SHADER | rcol::ADDITIVE_SHADER) => {
             textures(rcol::DIFFUSE_MAP).collect()
@@ -723,6 +727,8 @@ mod tests {
             assert_eq!(part_textures(Some(shader), &own, &[preset]), [map]);
             assert_eq!(part_textures(Some(shader), &[], &[preset]), []);
         }
+        let pane = Some(rcol::GLASS_FOR_RABBIT_HOLES_SHADER);
+        assert_eq!(part_textures(pane, &own, &[preset]), []);
         let alpha = Some(rcol::PHONG_ALPHA_SHADER);
         assert_eq!(part_textures(alpha, &own, &[preset]), [map, preset]);
     }

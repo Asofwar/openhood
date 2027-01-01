@@ -41,3 +41,27 @@ fn loads_the_original_waterfall_particle_atlas() -> anyhow::Result<()> {
     assert!(texture.rgba8.chunks_exact(4).any(|rgba| rgba[3] != 0));
     Ok(())
 }
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR with Steam Swarm and particle image resources"]
+fn sprites_of_a_material_get_its_normal_map_and_numbers() -> anyhow::Result<()> {
+    let game = std::path::PathBuf::from(
+        std::env::var_os("OPENHOOD_GAME_DIR").expect("OPENHOOD_GAME_DIR is required"),
+    );
+    let install = GameInstall::discover_with_user_content(&game, None)?;
+    let vfs = Vfs::new(install.sources().to_vec())?;
+    for name in ["brushteethinter", "ep2laundrydripssmall", "ep5dogdrool"] {
+        let loaded = load_particle_effect(&vfs, name)?.expect("missing visual");
+        let fluids: Vec<_> = (loaded.textures.values())
+            .filter_map(|texture| texture.fluid.as_deref())
+            .collect();
+        assert_eq!(fluids.len(), 1, "{name}");
+        let numbers = fluids[0].numbers;
+        assert!(numbers.refraction_distortion_scale != 0., "{name}");
+        // A normal map points mostly out of its plane.
+        let normal = &fluids[0].normal.rgba8;
+        let blue: usize = (normal.chunks_exact(4)).map(|p| usize::from(p[2])).sum();
+        assert!(blue / (normal.len() / 4) > 128, "{name}");
+    }
+    Ok(())
+}
