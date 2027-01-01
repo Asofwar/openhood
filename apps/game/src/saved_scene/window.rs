@@ -23,8 +23,8 @@ use oh_scriptcore::{
     lot_focus::{LiveViewV1, ShownLevel, WallMode},
     saved_camera::{
         CameraBoundsV3, CameraRaise, GetCameraBoundsV3, ManualCameraView, ScreenCameraPlanes,
-        SetManualCameraV3, WalkCameraV1, GET_CAMERA_BOUNDS_SYMBOL_V3, SET_MANUAL_CAMERA_SYMBOL_V3,
-        WALK_CAMERA_SYMBOL_V1,
+        SetManualCameraV3, WalkCameraV1, CAMERA_STAYS, CAMERA_TRAVELS, GET_CAMERA_BOUNDS_SYMBOL_V3,
+        SET_MANUAL_CAMERA_SYMBOL_V3, WALK_CAMERA_SYMBOL_V1,
     },
 };
 use oh_ui::{
@@ -204,6 +204,12 @@ pub(super) struct Viewport {
     /// The object that the scripts' camera followed when `pose` was read.
     pub(super) followed: Option<u64>,
     pub(super) free_camera: bool,
+    /// What the scripts' camera did beside the player when `pose` was read.
+    travel: u32,
+    /// The player turned the camera since the scripts last had it.
+    turned: bool,
+    /// The player changed the distance since then.
+    zoomed: bool,
     /// The bounds of the camera at the last frame of the simulation.
     bounds: CameraBoundsV3,
     /// How far the ground raised the last view above `camera`.
@@ -418,16 +424,29 @@ impl Viewport {
                 .map(Vec3::from_array)
                 .context("cannot transform the saved camera into the active lot")
         };
+        // The last step of a travel comes with the news that it is over.
+        let travel = scene.map_or(CAMERA_STAYS, |scene| scene.travel);
+        let travelled = match travel {
+            CAMERA_STAYS => self.travel,
+            _ => travel,
+        };
+        self.travel = travel;
         // The game's camera goes along with the object it follows, and the
-        // player's turn and distance stay.
+        // player's turn and distance stay. They also stay on a travel, which
+        // goes on to its target and changes only what the player did not.
         if let Some((camera, (old, new))) = self
             .camera
             .as_mut()
             .filter(|_| self.free_camera && self.camera_requests == requests)
             .zip(self.pose.zip(pose))
-            .filter(|(_, (old, new))| old != new && shifted(old, new))
+            .filter(|(_, (old, new))| old != new)
+            .filter(|(_, (old, new))| travelled != CAMERA_STAYS || shifted(old, new))
         {
-            camera.eye += local(new.target)? - local(old.target)?;
+            let [target, eye] = [local(new.target)?, local(new.eye)?];
+            camera.eye += target - local(old.target)?;
+            if travelled == CAMERA_TRAVELS && !shifted(&old, &new) {
+                travel_on(camera, eye - target, self.turned, self.zoomed);
+            }
             self.pose = pose;
         }
         // A click on the portrait of a Sim that has not moved asks for the
@@ -440,6 +459,7 @@ impl Viewport {
             }
             self.camera = Some(camera);
             self.free_camera = false;
+            (self.turned, self.zoomed) = (false, false);
         }
         self.pose = pose;
         self.camera_requests = requests;
@@ -604,6 +624,9 @@ impl Viewport {
                     (manual.walk)();
                 }
             }
+            self.turned |= response.dragged() && response.drag_delta() != egui::Vec2::ZERO;
+            self.zoomed |=
+                response.hovered() && ui.input(|input| input.smooth_scroll_delta.y != 0.);
             if response.dragged() || camera.eye != eye {
                 self.free_camera = true;
                 self.view_revision += 1;
@@ -701,6 +724,24 @@ fn above_ground(roof: CameraRaise, ground: f32) -> CameraRaise {
         height: (roof.height - ground).max(0.),
         ..roof
     }
+}
+
+/// Takes the turn and the distance of the scripts' camera, whose eye is at
+/// `offset` from its target, unless the player has changed them.
+fn travel_on(camera: &mut LotCamera, offset: Vec3, turned: bool, zoomed: bool) {
+    let old = *camera;
+    let target = old.target();
+    let own = old.eye - target;
+    let distance = if zoomed { own } else { offset }.length();
+    let way = if turned { own } else { offset }.normalize_or_zero();
+    let eye = target + way * distance;
+    if turned {
+        camera.continue_from(&old, eye, target);
+    } else {
+        camera.aim_at(eye, target);
+    }
+    // The slopes belong to the distance.
+    camera.look(0., 0.);
 }
 
 /// Whether the camera of the scripts only moved, without a turn or a zoom.
@@ -1807,7 +1848,7 @@ fn create_samples(
 pub(super) mod tests {
     use super::{super::device::Rebuild, speed::tests::Game, *};
     use oh_render::preview::SceneLight;
-    use oh_scriptcore::ui_frame::UiMouseV1;
+    use oh_scriptcore::{saved_camera::CAMERA_CARRIES_EYE, ui_frame::UiMouseV1};
     use oh_ui::lot_data::{
         demo,
         structures::RoofVisibility,
@@ -3678,6 +3719,136 @@ pub(super) mod tests {
         let back = viewport.prepare(&lot, Some(scene), None, true)?.1;
         assert_eq!((back.eye(), back.target()), (sim.eye(), sim.target()));
         assert!(!viewport.free_camera);
+        Ok(())
+    }
+
+    /// The player's view at a third of a move of the scripts, after the input
+    /// that follows it, and at the end of the move. Each is a target and the
+    /// offset of the eye from it. `eyes` are the offsets of the scripts.
+    fn input_on_a_travel(
+        travel: u32,
+        eyes: [Vec3; 4],
+        input: impl FnOnce(&mut InputRig),
+    ) -> Result<[[Vec3; 2]; 3]> {
+        let renderer = SavedSceneRenderer::open()?;
+        let mut lot = open_courtyard(
+            demo::courtyard(),
+            (&renderer.device, &renderer.queue),
+            &renderer.preview,
+        )?;
+        lot.place_in_world([0.; 3]);
+        let mut rig = InputRig::new(no_keys);
+        rig.viewport = Viewport {
+            image: Some((
+                RenderTarget::new(&renderer.device, [320, 180]),
+                egui::TextureId::default(),
+            )),
+            ..Default::default()
+        };
+        let show = |rig: &mut InputRig, step: usize| -> Result<[Vec3; 2]> {
+            let target = Vec3::X * 4. * step as f32;
+            let mut scene = SavedCameraScene::default();
+            scene.view.optics.pose = SavedCameraView {
+                eye: (target + eyes[step]).to_array(),
+                target: target.to_array(),
+            };
+            // The step that arrives is no longer on the way.
+            scene.travel = if step < 3 { travel } else { CAMERA_STAYS };
+            let view = rig.viewport.prepare(&lot, Some(scene), None, true)?.1;
+            let target = Vec3::from_array(view.target());
+            Ok([target, Vec3::from_array(view.eye()) - target])
+        };
+        show(&mut rig, 0)?;
+        let before = show(&mut rig, 1)?;
+        input(&mut rig);
+        let after = show(&mut rig, 1)?;
+        show(&mut rig, 2)?;
+        Ok([before, after, show(&mut rig, 3)?])
+    }
+
+    const LIFTED: [Vec3; 4] = [
+        Vec3::new(0., 6., 8.),
+        Vec3::new(-2., 12., 8.),
+        Vec3::new(-2., 12., 9.),
+        Vec3::new(0., 6., 8.),
+    ];
+    const TURNED: [Vec3; 4] = [
+        Vec3::new(0., 6., 8.),
+        Vec3::new(4.8, 6., 6.4),
+        Vec3::new(6.4, 6., 4.8),
+        Vec3::new(8., 6., 0.),
+    ];
+    const ZOOMED: [Vec3; 4] = [
+        Vec3::new(0., 6., 8.),
+        Vec3::new(0., 7.5, 10.),
+        Vec3::new(0., 9., 12.),
+        Vec3::new(0., 12., 16.),
+    ];
+
+    fn near(a: Vec3, b: Vec3) {
+        assert!(a.distance(b) < 1e-3, "{a} is not {b}");
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, uses only a synthetic lot"]
+    fn a_wheel_on_a_travel_takes_the_distance_and_the_target_goes_on() -> Result<()> {
+        let click = |rig: &mut InputRig| {
+            rig.frame(true, vec![pointer(300.), wheel(0., 1.)]);
+            for _ in 0..40 {
+                rig.frame(true, Vec::new());
+            }
+        };
+        let [before, after, end] = input_on_a_travel(CAMERA_CARRIES_EYE, LIFTED, click)?;
+        assert!(after[1].length() < before[1].length() - 0.1);
+        near(end[0], Vec3::X * 12.);
+        near(end[1], after[1]);
+        // The scripts go on with their turn at the distance of the player.
+        let [_, after, end] = input_on_a_travel(CAMERA_TRAVELS, TURNED, click)?;
+        assert!(after[1].length() < 9.9);
+        near(end[0], Vec3::X * 12.);
+        near(end[1], TURNED[3].normalize() * after[1].length());
+        // The way to the map does not give way.
+        let [_, _, end] = input_on_a_travel(CAMERA_STAYS, LIFTED, click)?;
+        near(end[1], LIFTED[3]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, uses only a synthetic lot"]
+    fn a_drag_on_a_travel_takes_the_turn_and_the_target_goes_on() -> Result<()> {
+        let drag = |rig: &mut InputRig| {
+            rig.frame(true, vec![pointer(300.)]);
+            rig.frame(true, vec![button(300., true)]);
+            rig.frame(true, vec![pointer(340.)]);
+            rig.frame(true, vec![button(340., false)]);
+        };
+        let [before, after, end] = input_on_a_travel(CAMERA_CARRIES_EYE, LIFTED, drag)?;
+        assert!(after[1].distance(before[1]) > 0.5);
+        near(end[0], Vec3::X * 12.);
+        near(end[1], after[1]);
+        // The scripts go on to their distance at the turn of the player.
+        let [_, after, end] = input_on_a_travel(CAMERA_TRAVELS, ZOOMED, drag)?;
+        near(end[0], Vec3::X * 12.);
+        near(end[1], after[1].normalize() * ZOOMED[3].length());
+        Ok(())
+    }
+
+    /// An edge scroll of the original is such a walk. The simulation ends the
+    /// move of the target when it hears of it, which takes a frame or two.
+    #[test]
+    #[ignore = "requires a wgpu adapter, uses only a synthetic lot"]
+    fn a_walk_on_a_travel_is_not_lost() -> Result<()> {
+        let walk = |rig: &mut InputRig| {
+            rig.frame(true, vec![press(egui::Key::D)]);
+        };
+        for (travel, eyes) in [(CAMERA_CARRIES_EYE, LIFTED), (CAMERA_TRAVELS, TURNED)] {
+            let [before, after, end] = input_on_a_travel(travel, eyes, walk)?;
+            let step = after[0] - before[0];
+            assert!(step.length() > 0.01);
+            near(end[0], Vec3::X * 12. + step);
+            let kept = travel == CAMERA_CARRIES_EYE;
+            near(end[1], if kept { after[1] } else { eyes[3] });
+        }
         Ok(())
     }
 

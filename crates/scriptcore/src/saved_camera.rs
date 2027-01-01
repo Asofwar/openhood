@@ -106,7 +106,8 @@ pub const GET_SAVED_CAMERA_SYMBOL_V4: &[u8] = b"openhood_get_saved_camera_v4\0";
 /// for a request that leaves the pose as it is, such as a look at a Sim that
 /// the camera is already on, and when a camera key goes on from the view of the
 /// player. `followed` is the object that the camera follows, or 0. The pose of
-/// `view` contains the height of `raised`.
+/// `view` contains the height of `raised`. `travel` is one of `CAMERA_STAYS`,
+/// `CAMERA_TRAVELS` and `CAMERA_CARRIES_EYE`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct SavedCameraScene {
@@ -114,10 +115,21 @@ pub struct SavedCameraScene {
     pub requests: u32,
     pub followed: u64,
     pub raised: CameraRaise,
+    pub travel: u32,
 }
 
-pub type GetSavedCameraV9 = unsafe extern "C" fn(*mut SavedCameraScene) -> i32;
-pub const GET_SAVED_CAMERA_SYMBOL_V9: &[u8] = b"openhood_get_saved_camera_v9\0";
+pub type GetSavedCameraV10 = unsafe extern "C" fn(*mut SavedCameraScene) -> i32;
+pub const GET_SAVED_CAMERA_SYMBOL_V10: &[u8] = b"openhood_get_saved_camera_v10\0";
+
+/// No travel of the scripts goes on beside the input of the player. A locked
+/// camera and the way to or from the map do not give way to it either.
+pub const CAMERA_STAYS: u32 = 0;
+/// The scripts move the target, the distance or the turn. The player's input
+/// takes over the distance or the turn and leaves the rest.
+pub const CAMERA_TRAVELS: u32 = 1;
+/// The scripts move the eye too. Any input of the player leaves them only the
+/// target.
+pub const CAMERA_CARRIES_EYE: u32 = 2;
 
 /// Tells the camera that the player walks away with it. The window calls it for
 /// every frame of such a walk, and the next step of the camera hears of it.

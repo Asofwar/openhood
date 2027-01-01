@@ -426,7 +426,7 @@ fn a_request_for_the_view_the_camera_has_is_counted() {
         let mut scene = crate::saved_camera::SavedCameraScene::default();
         // SAFETY: the output lives through the call.
         #[allow(unsafe_code)]
-        let status = unsafe { camera::openhood_get_saved_camera_v9(&mut scene) };
+        let status = unsafe { camera::openhood_get_saved_camera_v10(&mut scene) };
         assert_eq!(status, 1);
         (scene.view.optics.pose, scene.requests)
     };

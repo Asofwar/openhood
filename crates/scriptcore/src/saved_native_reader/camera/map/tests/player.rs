@@ -417,12 +417,44 @@ fn beside_an_object(test: impl FnOnce()) -> anyhow::Result<()> {
 }
 
 fn followed() -> u64 {
+    seen().followed
+}
+
+fn seen() -> crate::saved_camera::SavedCameraScene {
     let mut scene = crate::saved_camera::SavedCameraScene::default();
     // SAFETY: the output lives through the call.
     #[allow(unsafe_code)]
-    let status = unsafe { camera::openhood_get_saved_camera_v9(&mut scene) };
+    let status = unsafe { camera::openhood_get_saved_camera_v10(&mut scene) };
     assert_eq!(status, 1);
-    scene.followed
+    scene
+}
+
+#[test]
+fn the_window_hears_which_travel_gives_way_to_the_player() {
+    use crate::saved_camera::{CAMERA_CARRIES_EYE, CAMERA_STAYS, CAMERA_TRAVELS};
+    mounted(|| {
+        let after = |ask: &dyn Fn()| {
+            start();
+            ask();
+            frame(0.1);
+            seen().travel
+        };
+        let target = [30., 0., 0.];
+        assert_eq!(after(&|| ()), CAMERA_STAYS);
+        let plain = || camera::travel::request(None, target, 1., true);
+        assert_eq!(after(&plain), CAMERA_TRAVELS);
+        tick();
+        assert_eq!(seen().travel, CAMERA_STAYS, "the move is over");
+        assert_eq!(after(&|| lerp(5., -30., 60., 1.)), CAMERA_TRAVELS);
+        tick();
+        let placed = || camera::travel::request(Some([30., 4., 9.]), target, 1., true);
+        assert_eq!(after(&placed), CAMERA_CARRIES_EYE);
+        reader(|r| r.camera_controls.locked = true);
+        assert_eq!(seen().travel, CAMERA_STAYS, "a locked camera");
+        reader(|r| r.camera_controls.locked = false);
+        tick();
+        assert_eq!(after(&|| enable(1.)), CAMERA_STAYS, "the way to the map");
+    });
 }
 
 /// The scripts ask for the move to a Sim and then for the follow of it.

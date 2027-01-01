@@ -798,7 +798,24 @@ fn scene() -> Option<crate::saved_camera::SavedCameraScene> {
             .filter(|follow| !follow.closing)
             .map_or(0, |follow| follow.guid),
         raised: roof::held(r),
+        travel: travel_beside_player(r),
     })
+}
+
+/// What the scripts still move while the player's input is heard.
+fn travel_beside_player(r: &Reader) -> u32 {
+    use crate::saved_camera::{CAMERA_CARRIES_EYE, CAMERA_STAYS, CAMERA_TRAVELS};
+    if r.camera_controller_type != MAIN_CONTROLLER
+        || r.camera_controls.locked
+        || r.camera_transition.changes_mode()
+    {
+        return CAMERA_STAYS;
+    }
+    match r.camera_travel {
+        Some(travel) if travel.carries_eye() => CAMERA_CARRIES_EYE,
+        None if !r.camera_transition.active() => CAMERA_STAYS,
+        _ => CAMERA_TRAVELS,
+    }
 }
 
 /// Reads the lens, pose, clip range and active channel from one world snapshot.
@@ -824,7 +841,7 @@ pub unsafe extern "C" fn openhood_get_saved_camera_v4(
 /// A non-null output is writable for one SavedCameraScene.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub unsafe extern "C" fn openhood_get_saved_camera_v9(
+pub unsafe extern "C" fn openhood_get_saved_camera_v10(
     out: *mut crate::saved_camera::SavedCameraScene,
 ) -> i32 {
     if out.is_null() {
