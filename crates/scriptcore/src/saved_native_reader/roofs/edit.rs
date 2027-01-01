@@ -4,7 +4,7 @@ use super::{display_levels, key, mounted, query, record_unimplemented, saved_res
 use crate::{
     resources::{managed_key, managed_key_bytes},
     save_resource_scope,
-    saved_native_reader::{scene_media, READERS},
+    saved_native_reader::{rooms::exterior, scene_media, READERS},
 };
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
@@ -169,13 +169,28 @@ fn prepare(package: &Package, id: u64, edit: Edit) -> Result<Replacements> {
     Ok(changes)
 }
 
+/// The list of outdoor rooms after the changes if they alter it: the roofs and
+/// the style of the automatic one decide about it.
+fn outdoors(package: &Package, id: u64, changes: &Replacements) -> Result<Option<(Tgi, Vec<u8>)>> {
+    let edits = changes.iter().cloned();
+    let edited = package.with_overlay(edits.map(|(key, bytes)| (key, Some(bytes))))?;
+    // The edit itself stays possible on a lot that cannot be read in full.
+    Ok(exterior::update(&edited, id).unwrap_or_else(|error| {
+        eprintln!("Cannot list the outdoor rooms of a lot: {error:#}");
+        None
+    }))
+}
+
 fn apply(id: u64, edit: Edit, entry: &'static str) {
     let Some(previous) = mounted(id) else { return };
     let publish = || -> Result<()> {
-        let changes = prepare(&previous, id, edit)?;
+        let mut changes = prepare(&previous, id, edit)?;
         if changes.is_empty() {
             return Ok(());
         }
+        let relisted = outdoors(&previous, id, &changes)?;
+        let redraw = relisted.is_some() || !matches!(edit, Edit::Style(_));
+        changes.extend(relisted);
         // An active build tool owns publication and the matching undo
         // record. It can re-enter the native reader to apply that edit.
         if crate::user_tools::submit_roof(&previous, id, changes.clone()) {
@@ -198,7 +213,9 @@ fn apply(id: u64, edit: Edit, entry: &'static str) {
             .context("lot changed while publishing roof")?;
         if !matches!(edit, Edit::Style(_)) {
             super::invalidate(reader, id, matches!(edit, Edit::Remove));
-            drop(readers);
+        }
+        drop(readers);
+        if redraw {
             scene_media::rebuild(id);
         }
         Ok(())
