@@ -266,10 +266,10 @@ fn a_material_state_colours_the_instance_that_selected_it() -> Result<()> {
     Ok(())
 }
 
-/// A reflection is loaded for an object outdoors, and only while the card has room.
+/// A reflection is loaded in a room and outdoors, but only while the card has room.
 #[test]
 #[ignore = "requires a GPU adapter without a window"]
-fn a_reflection_needs_an_object_outdoors_and_room_on_the_card() -> Result<()> {
+fn a_reflection_is_loaded_in_rooms_too_while_the_card_has_memory() -> Result<()> {
     use oh_formats::rcol::{DiffuseUse, Shine};
     let pair = || {
         Pair::with(|lod| {
@@ -313,34 +313,50 @@ fn a_reflection_needs_an_object_outdoors_and_room_on_the_card() -> Result<()> {
     let mut rooms = pair()?;
     (rooms.objects).set_material_states(&[(FIRST, STATE), (SECOND, STATE)]);
     rooms.objects.placements[0].in_room = true;
-    assert_eq!(shining(&settle(&mut rooms, &view.gpu)?), [1]);
+    let mut shown = shining(&settle(&mut rooms, &view.gpu)?);
+    shown.sort_unstable();
+    assert_eq!(shown, [0, 1]);
 
     let mut street = pair()?;
     street.objects.set_material_states(&[(FIRST, STATE)]);
     let frame = settle(&mut street, &view.gpu)?;
     assert_eq!(shining(&frame), [0]);
     let gpu = (&view.device, &view.queue);
-    let draw = |gpu_cache: &mut LotObjectGpu| -> Result<(usize, u64)> {
-        let mut placements = Vec::new();
-        let (drawn, _) = gpu_cache.prepare_with_terrain_shadow(
-            gpu,
-            &view.renderer,
-            &frame,
-            None,
-            Some(&mut placements),
-        )?;
+    let draw = |gpu_cache: &mut LotObjectGpu, frame: &ObjectFrame| -> Result<(usize, u64)> {
+        // No cursor is over the picture, and the main view still counts.
+        let (drawn, _) =
+            gpu_cache.prepare_with_terrain_shadow(gpu, &view.renderer, frame, None, None)?;
         Ok((drawn.stats.omitted_by_budget, drawn.stats.resident_bytes))
     };
-    let (_, full) = draw(&mut view.gpu)?;
+    let (_, full) = draw(&mut view.gpu, &frame)?;
     assert!(view.gpu.takes_shine());
     // One byte less, and the object stays without its map, which is not loaded again.
     let mut tight = LotObjectGpu::new(&view.device, 2, full - 1)?;
-    assert_eq!(draw(&mut tight)?.0, 0);
+    assert_eq!(draw(&mut tight, &frame)?.0, 0);
     assert!(!tight.takes_shine());
     assert!(shining(&settle(&mut street, &tight)?).is_empty());
+    // With room again the map is loaded, and the object stays in sight meanwhile.
+    let mut later = pair()?;
+    later.objects.set_material_states(&[(FIRST, STATE)]);
+    let plain = settle(&mut later, &tight)?;
+    assert!(shining(&plain).is_empty());
     tight.set_budget(full + (1 << 20));
-    draw(&mut tight)?;
+    draw(&mut tight, &plain)?;
     assert!(tight.takes_shine());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let eye = (&later.near, None, None);
+        let frame = (later.objects)
+            .update_views(&later.assets, eye, None, Instant::now(), Some(&tight))
+            .main;
+        let shown = (frame.objects.values()).all(|state| *state == ObjectStatus::Ready);
+        assert!(shown, "the object disappeared");
+        if shining(&frame) == [0] {
+            break;
+        }
+        ensure!(Instant::now() < deadline, "the map never came");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     Ok(())
 }
 

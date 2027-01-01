@@ -1645,7 +1645,8 @@ fn prepare_open_lot(
         }
         let result = (|| -> Result<ExteriorProbe> {
             let objects = furnished.placements(&lot)?;
-            let target = SceneProbe::new(device, preview, 64)?;
+            let mut target = SceneProbe::new(device, preview, 64)?;
+            target.set_room_cube(object_gpu.reflection_probe());
             object_gpu.reserve_scene_probe(target.resident_bytes())?;
             Ok(ExteriorProbe {
                 target,

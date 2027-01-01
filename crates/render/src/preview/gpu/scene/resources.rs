@@ -259,8 +259,9 @@ pub(super) struct Resources {
 }
 
 struct DiffuseLighting {
-    diffuse: TextureView,
+    diffuse: Option<TextureView>,
     specular: Option<TextureView>,
+    room: Option<TextureView>,
     terrain: TextureView,
     bind: BindGroup,
 }
@@ -285,7 +286,7 @@ impl Resources {
             shadow_view(device, &view_layout, layer)
         });
         let lighting =
-            lighting_bindings.bind(device, &lighting_buffer, &shadow_views[0].layer, [None; 2]);
+            lighting_bindings.bind(device, &lighting_buffer, &shadow_views[0].layer, [None; 3]);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Lot lighting and shadow shaders"),
             source: ShaderSource::Wgsl(
@@ -714,15 +715,17 @@ impl Resources {
         let specular = probe
             .and_then(SceneProbe::captured_cube)
             .map(|cube| &cube.1);
-        let Some(diffuse) = probe.and_then(SceneProbe::diffuse_cube) else {
+        let diffuse = probe.and_then(SceneProbe::diffuse_cube);
+        let room = probe.and_then(SceneProbe::room_cube).map(|cube| &cube.1);
+        if diffuse.is_none() && room.is_none() {
             *cache = None;
             return Cow::Borrowed(terrain.map_or(&self.lighting, |view| &view.lighting));
-        };
+        }
         let terrain = terrain.map_or(&self.shadow_views[0].layer, |view| &view.shadow.layer);
         if let Some(cached) = cache
             .as_ref()
-            .filter(|cached| &cached.diffuse == diffuse && &cached.terrain == terrain)
-            .filter(|cached| cached.specular.as_ref() == specular)
+            .filter(|cached| cached.diffuse.as_ref() == diffuse && &cached.terrain == terrain)
+            .filter(|cached| cached.specular.as_ref() == specular && cached.room.as_ref() == room)
         {
             return Cow::Owned(cached.bind.clone());
         }
@@ -730,11 +733,12 @@ impl Resources {
             device,
             &self.lighting_buffer,
             terrain,
-            [Some(diffuse), specular],
+            [diffuse, specular, room],
         );
         *cache = Some(DiffuseLighting {
-            diffuse: diffuse.clone(),
+            diffuse: diffuse.cloned(),
             specular: specular.cloned(),
+            room: room.cloned(),
             terrain: terrain.clone(),
             bind: bind.clone(),
         });
@@ -755,7 +759,7 @@ impl Resources {
                 device,
                 &self.lighting_buffer,
                 &shadow.layer,
-                [None; 2],
+                [None; 3],
             );
             TerrainShadowView { shadow, lighting }
         })
@@ -852,6 +856,7 @@ impl LightingBindings {
                     },
                 ),
                 entry(9, ShaderStages::FRAGMENT, cube),
+                entry(10, ShaderStages::FRAGMENT, cube),
             ],
         });
         let atlas = atlas.create_view(&TextureViewDescriptor {
@@ -917,7 +922,7 @@ impl LightingBindings {
         device: &Device,
         uniform: &Buffer,
         terrain: &TextureView,
-        [diffuse, specular]: [Option<&TextureView>; 2],
+        [diffuse, specular, room]: [Option<&TextureView>; 3],
     ) -> BindGroup {
         let entry = |binding, resource| BindGroupEntry { binding, resource };
         device.create_bind_group(&BindGroupDescriptor {
@@ -938,6 +943,10 @@ impl LightingBindings {
                 entry(
                     9,
                     BindingResource::TextureView(specular.unwrap_or(&self.black_diffuse)),
+                ),
+                entry(
+                    10,
+                    BindingResource::TextureView(room.unwrap_or(&self.black_diffuse)),
                 ),
             ],
         })

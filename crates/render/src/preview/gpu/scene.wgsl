@@ -34,6 +34,8 @@ struct ObjectLamp {
 @group(2) @binding(8) var<storage, read> object_lamps: array<ObjectLamp>;
 // Black until the surroundings have been captured.
 @group(2) @binding(9) var exterior_specular_cube: texture_cube<f32>;
+// What objects in rooms reflect. Black when the scene has none.
+@group(2) @binding(10) var room_specular_cube: texture_cube<f32>;
 @group(1) @binding(5) var material_bloom_sampler: sampler;
 
 // The noise of a roof, or how much of the reflection an object shows at each place.
@@ -187,15 +189,44 @@ fn highlight(cosine: f32, power: f32) -> f32 {
     return pow(clamp(cosine, 1e-30, 1.0), power);
 }
 
-// The captured surroundings in a direction, no sharper than the level `sharpest`.
-fn surroundings(mirrored: vec3<f32>, sharpest: f32) -> vec3<f32> {
+// A cube of surroundings in a direction, no sharper than the level `sharpest`.
+fn surroundings(cube: texture_cube<f32>, mirrored: vec3<f32>, sharpest: f32) -> vec3<f32> {
     let ray = rotate_y(mirrored, sunlight.diffuse_probe.yz);
     // A face of the cube spans two units at the distance one.
-    let texels = 0.5 * f32(textureDimensions(exterior_specular_cube).x)
+    let texels = 0.5 * f32(textureDimensions(cube).x)
         / max(abs(ray.x), max(abs(ray.y), abs(ray.z)));
     let step = texels * max(length(dpdx(ray)), length(dpdy(ray)));
     let level = max(log2(max(step, 1.0)), sharpest);
-    return textureSampleLevel(exterior_specular_cube, diffuse_sampler, ray, level).rgb;
+    return textureSampleLevel(cube, diffuse_sampler, ray, level).rgb;
+}
+
+struct Reflection {
+    normal: vec3<f32>,
+    mirrored: vec3<f32>,
+    // The share of the surroundings, more at a low angle.
+    share: f32,
+}
+
+fn phong_reflection(input: VertexOutput, front: bool) -> Reflection {
+    let face_normal = cross(dpdy(input.world), dpdx(input.world));
+    let outward = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
+    let normal = select(-outward, outward, front);
+    let to_eye = normalize(sunlight.camera_eye.xyz - input.world);
+    let facing = dot(normal, to_eye);
+    let away = 1.0 - facing;
+    let share = clamp(away * away * away + authored_material.shine_probe.x, 0.0, 1.0);
+    return Reflection(normal, 2.0 * facing * normal - to_eye, share);
+}
+
+// What a Phong surface in a room reflects: one fixed cube, whatever the light of
+// the room and the hour. The highlights of the lamps in the room are missing.
+fn room_shine(input: VertexOutput, front: bool) -> vec3<f32> {
+    let gloss = authored_material.shine;
+    if gloss.w < 1.0 { return vec3(0.0); }
+    let seen = phong_reflection(input, front);
+    let around = surroundings(room_specular_cube, seen.mirrored, authored_material.shine_probe.y);
+    return around * seen.share
+        * textureSample(noise_or_shine, diffuse_sampler, input.uv).rgb * gloss.rgb;
 }
 
 // What a Phong surface outdoors reflects: a highlight of the sun and of each lamp,
@@ -204,12 +235,9 @@ fn surroundings(mirrored: vec3<f32>, sharpest: f32) -> vec3<f32> {
 fn shine(input: VertexOutput, front: bool, visibility: f32) -> vec3<f32> {
     let gloss = authored_material.shine;
     if gloss.w < 1.0 || sunlight.diffuse_probe.x <= 0.0 { return vec3(0.0); }
-    let face_normal = cross(dpdy(input.world), dpdx(input.world));
-    let outward = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
-    let normal = select(-outward, outward, front);
-    let to_eye = normalize(sunlight.camera_eye.xyz - input.world);
-    let facing = dot(normal, to_eye);
-    let mirrored = 2.0 * facing * normal - to_eye;
+    let seen = phong_reflection(input, front);
+    let normal = seen.normal;
+    let mirrored = seen.mirrored;
     let power = gloss.w - 1.0;
     let sun = sunlight.toward_light.xyz;
     var light = sunlight.sun_color.rgb * clamp(100.0 * dot(normal, sun) * visibility, 0.0, 1.0)
@@ -220,9 +248,8 @@ fn shine(input: VertexOutput, front: bool, visibility: f32) -> vec3<f32> {
         light += lamp.color.rgb * clamp(100.0 * dot(normal, lamp.direction.xyz), 0.0, 1.0)
             * highlight(dot(mirrored, lamp.direction.xyz), power);
     }
-    let around = surroundings(mirrored, authored_material.shine_probe.y);
-    let away = 1.0 - facing;
-    light += around * clamp(away * away * away + authored_material.shine_probe.x, 0.0, 1.0);
+    light += surroundings(exterior_specular_cube, mirrored, authored_material.shine_probe.y)
+        * seen.share;
     return light * textureSample(noise_or_shine, diffuse_sampler, input.uv).rgb * gloss.rgb;
 }
 
@@ -349,7 +376,8 @@ fn scene_color_with_glow(input: VertexOutput, front: bool, glow: vec3<f32>) -> v
         // the vertex light is the room's directional term plus its ambient, without the sun
         // or the exterior probe, and the pixel shader doubles the clamped half-scaled light.
         if color.a < cutout { discard; }
-        lit = room_fog(color.rgb * (2.0 * input.interior_light), input.world);
+        lit = color.rgb * (2.0 * input.interior_light) + room_shine(input, front);
+        lit = room_fog(lit, input.world);
     } else if lighting > 0.0 {
         // Room floors and wall sides without a light map (see `shaded_interior`) keep the
         // probe-free model instead of exterior light.
@@ -424,7 +452,7 @@ fn shaded_pane(input: VertexOutput) -> @location(0) vec4<f32> {
     let to_eye = normalize(sunlight.camera_eye.xyz - input.world);
     let facing = dot(normal, to_eye);
     let mirrored = 2.0 * facing * normal - to_eye;
-    let around = surroundings(mirrored, 1.0);
+    let around = surroundings(exterior_specular_cube, mirrored, 1.0);
     let sky = mix(around, vec3(dot(around, vec3(0.21, 0.67, 0.12))), 0.5);
     let sun = sunlight.sun_color.rgb * highlight(dot(mirrored, sunlight.toward_light.xyz), 90.0);
     let away = 1.0 - facing;

@@ -659,6 +659,76 @@ fn black_paint_reflects_the_sun_and_the_surroundings() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires a GPU adapter without a window"]
+fn paint_in_a_room_reflects_the_cube_of_rooms_only() -> Result<()> {
+    let stage = stage()?;
+    let gpu = (&stage.device, &stage.queue);
+    let (device, queue) = gpu;
+    let preview = &stage.preview;
+    // The surroundings outdoors differ from the cube of the rooms.
+    let (mut outdoors, _) = gray_surroundings(&stage)?;
+    let mut early = SceneProbe::new(device, preview, 16)?;
+    let gray = PreparedCube {
+        faces: std::array::from_fn(|_| vec![texel([102, 102, 102, 255])]),
+    };
+    let around = 102. / 255.;
+    let cube = preview.upload_cube(device, queue, &gray)?;
+    let black = preview.upload_image(device, queue, &texel([0, 0, 0, 255]));
+    let full = preview.upload_image(device, queue, &texel([255; 4]));
+    let shot = |map: Option<&_>, probe: &SceneProbe, eye, light| {
+        let shine = Shine {
+            map: "00000000:00000000:0000000000000000".parse()?,
+            color: [1., 0.5, 1.],
+            power: 200.,
+            offset: 0.5,
+            level: 0.,
+        };
+        let style = SceneSurface::Material {
+            color: [1.; 3],
+            cutoff: 0.,
+            shine: map.map(|map| (map, shine)),
+        };
+        let images = preview.bind_scene_images(device, [(&black, None, style)]);
+        let mesh = prepare_mesh(&room([0., 0., 1.]))?;
+        let mesh = preview.upload(device, &mesh, &images, &[Some(0), Some(0)])?;
+        let scene = SceneBatches {
+            surfaces: &[],
+            objects: Some(SceneInstances {
+                buffer: &InstanceBuffer::new(device, 1)?,
+                transforms: &[Instance::new([0.; 3], 1., 0.).with_interior_light(light)],
+                batches: &[InstanceBatch {
+                    mesh: &mesh,
+                    instances: 0..1,
+                    opacity: 1.,
+                }],
+                individual_draws: false,
+            }),
+        };
+        let view = CameraView::look_at(eye, [0., 0., 1.], 1., [0.1, 50.])?
+            .with_gamma_curve(GammaCurve::new([1e6; 3])?);
+        // The eye would see the reflection of this sun.
+        stage.lit_pixel(&scene, &view, Some(probe), [0., 0., 1.])
+    };
+    let (front, aside) = ([0., 0., 5.], [3., 0., 1.5]);
+    near(shot(Some(&full), &outdoors, front, [0.; 3])?, [0.; 3]);
+    outdoors.set_room_cube(Some(cube.clone()));
+    early.set_room_cube(Some(cube));
+    let colour = |share: f32| [share * around, share * around * 0.5, share * around];
+    // The cube is there before the first capture, and the light of the room adds nothing.
+    for probe in [&outdoors, &early] {
+        for light in [[0.; 3], [0.5; 3]] {
+            near(shot(None, probe, front, light)?, [0.; 3]);
+            near(shot(Some(&black), probe, front, light)?, [0.; 3]);
+            near(shot(Some(&full), probe, front, light)?, colour(0.5));
+            let edge = shot(Some(&full), probe, aside, light)?;
+            near(edge, colour(edge[0] / around));
+            assert!((0.7..1.01).contains(&(edge[0] / around)), "{edge:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a local wgpu adapter"]
 fn the_inner_side_of_a_distant_wall_does_not_show_through_it() -> Result<()> {
     let stage = stage()?;
