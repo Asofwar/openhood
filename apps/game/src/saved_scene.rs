@@ -141,6 +141,7 @@ struct LiveSceneSources {
     mirror_reflections: oh_scriptcore::ui_frame::MirrorReflectionsV1,
     scene_shadows: oh_scriptcore::ui_frame::SceneShadowsV1,
     scene_samples: oh_scriptcore::ui_frame::SceneSamplesV1,
+    scene_detail: oh_scriptcore::ui_frame::GetSceneDetailV1,
     sims: sims::Source,
     pool_surface: oh_scriptcore::sim_frame::GetPoolSurfaceV1,
     heads: sims::private::Source,
@@ -316,6 +317,13 @@ impl LiveSceneSources {
                 )
             }
             .context("find the edge smoothing option")?,
+            // SAFETY: this versioned export takes nothing and returns its structure.
+            scene_detail: *unsafe {
+                library.get::<oh_scriptcore::ui_frame::GetSceneDetailV1>(
+                    oh_scriptcore::ui_frame::SCENE_DETAIL_SYMBOL_V1,
+                )
+            }
+            .context("find the options of the open lot")?,
             sims: sims::load(library)?,
             // SAFETY: the versioned symbol takes the node GUID and returns one float.
             pool_surface: *unsafe {
@@ -2152,6 +2160,12 @@ impl SavedSceneRenderer {
             });
         lot.set_force_high_lod(high_lod);
         if let Some((sources, _)) = live {
+            let detail = (sources.scene_detail)();
+            lot.set_scene_detail(
+                detail.shadow_map,
+                detail.tree_quality,
+                detail.post_process != 0,
+            );
             lot.set_dark_lot((sources.dark_lot)(lot_id) != 0);
             // Until an edit is rebuilt the live surfaces belong to other walls.
             if *opened == LotState::read(Some(sources), lot_id)? {

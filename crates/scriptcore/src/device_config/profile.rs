@@ -195,6 +195,98 @@ mod tests {
         follows_the_applied_option("EdgeSmoothing", "FSAALevel", samples, sessions)
     }
 
+    const DETAIL_SESSION: &str = "OPENHOOD_TEST_SCENE_DETAIL_SESSION";
+
+    /// One run of the game with the options of `DETAIL_RULES`: what the lot gets
+    /// at the start, then after each accepted choice. Does nothing in an ordinary run.
+    #[test]
+    fn a_session_changes_the_detail_of_the_open_lot() {
+        use super::super::state::{oh_scene_detail_v1, set_option};
+        let Ok(session) = std::env::var(DETAIL_SESSION) else {
+            return;
+        };
+        let shown = || {
+            let detail = oh_scene_detail_v1();
+            [detail.shadow_map, detail.tree_quality, detail.post_process]
+        };
+        let choose = |lighting: u32, trees: u32, effects: u32| {
+            let before = shown();
+            for (name, n) in [
+                ("LightingQuality", lighting),
+                ("TreeQuality", trees),
+                ("VisualEffects", effects),
+            ] {
+                assert_eq!(set_option(Some(name.into()), n), 1);
+            }
+            assert_eq!(shown(), before, "the options are not applied yet");
+            commit(true);
+            shown()
+        };
+        if session == "first" {
+            assert_eq!(shown(), [2048, 4, 1]);
+            assert_eq!(choose(2, 1, 1), [1024, 1, 0]);
+            // Only the start of the game sets the property of the bloom again.
+            assert_eq!(choose(3, 3, 3), [2048, 3, 0]);
+            commit(false);
+        } else {
+            assert_eq!(shown(), [2048, 3, 1]);
+        }
+    }
+
+    /// The options of the installed rules that an open lot takes over.
+    const DETAIL_RULES: &str = "set ConfigGroup Config
+setProp $ConfigGroup RenderPostProcessEnabled true
+option LightingQuality
+setting 2
+prop $ConfigGroup ShadowMapSize 1024
+setting 3
+prop $ConfigGroup ShadowMapSize 2048
+end
+option VisualEffects
+setting 1
+prop $ConfigGroup RenderPostProcessEnabled false
+setting 3
+prop $ConfigGroup SwarmQuality 3
+end
+option TreeQuality
+setting 1
+prop $ConfigGroup RenderTreeAlphaEdges false
+setting 3
+prop $ConfigGroup RenderTreeAlphaEdges true
+setting 4
+prop $ConfigGroup RenderTreeAlphaEdges true
+end
+setOption LightingQuality 3
+setOption VisualEffects 3
+setOption TreeQuality 4
+";
+
+    #[test]
+    fn the_open_lot_gets_its_detail_when_the_options_are_applied() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("Game/Bin");
+        fs::create_dir_all(&bin)?;
+        fs::write(bin.join("GraphicsRules.sgr"), DETAIL_RULES)?;
+        for session in ["first", "second"] {
+            let run = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "--nocapture"])
+                .arg("device_config::profile::tests::a_session_changes_the_detail_of_the_open_lot")
+                .env(DETAIL_SESSION, session)
+                .env("OPENHOOD_GAME_DIR", root.path())
+                .env("OPENHOOD_USER_DIR", root.path())
+                .env("OPENHOOD_BOOT_SCRATCH", root.path().join("scratch"))
+                .env_remove("OPENHOOD_BOOT_SAVE")
+                .output()?;
+            let text = String::from_utf8_lossy(&run.stdout);
+            anyhow::ensure!(
+                run.status.success() && text.contains("1 passed"),
+                "session {session}: {text}{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+        Ok(())
+    }
+
     const DISPLAY_SESSION: &str = "OPENHOOD_TEST_DISPLAY_SESSION";
 
     /// One run of the game that starts full screen or not, saves, chooses the
