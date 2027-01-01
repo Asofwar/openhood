@@ -47,6 +47,8 @@ pub enum FadeRange {
     RabbitHole,
     /// By the setting for objects.
     Object,
+    /// Not named. Only some kinds of models fade without it.
+    Unset,
 }
 
 /// How a model fades in front of the camera.
@@ -60,8 +62,8 @@ pub struct CameraFade {
     pub boxes: Vec<[[f32; 3]; 2]>,
 }
 
-/// Reads how the model of a MODL block fades in front of the camera, if it does.
-pub fn camera_fade(data: &[u8]) -> Result<Option<CameraFade>, Error> {
+/// Reads how the model of a MODL block fades in front of the camera.
+pub fn camera_fade(data: &[u8]) -> Result<CameraFade, Error> {
     fn corners(reader: &mut Reader<'_>) -> Result<[[f32; 3]; 2], Error> {
         let mut corners = [[0.; 3]; 2];
         for value in corners.as_flattened_mut() {
@@ -70,11 +72,16 @@ pub fn camera_fade(data: &[u8]) -> Result<Option<CameraFade>, Error> {
         Ok(corners)
     }
     let mut reader = Reader::tagged(data, b"MODL", "MODL")?;
-    if reader.word()? < 0x102 {
-        return Ok(None);
-    }
+    let version = reader.word()?;
     reader.skip(4)?;
     let bounds = corners(&mut reader)?;
+    if version < 0x102 {
+        return Ok(CameraFade {
+            range: FadeRange::Unset,
+            bounds,
+            boxes: vec![bounds],
+        });
+    }
     let count = reader.count()?;
     if count > reader.remaining().len() / 24 {
         return Err(Error::Truncated("MODL boxes"));
@@ -86,16 +93,16 @@ pub fn camera_fade(data: &[u8]) -> Result<Option<CameraFade>, Error> {
         1 => FadeRange::From(f32::from_le_bytes(reader.array()?)),
         2 => FadeRange::RabbitHole,
         3 => FadeRange::Object,
-        _ => return Ok(None),
+        _ => FadeRange::Unset,
     };
     if boxes.is_empty() {
         boxes.push(bounds);
     }
-    Ok(Some(CameraFade {
+    Ok(CameraFade {
         range,
         bounds,
         boxes,
-    }))
+    })
 }
 
 /// Parses the model LOD directory from a MODL block.
