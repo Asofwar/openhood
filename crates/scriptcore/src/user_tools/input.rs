@@ -2,6 +2,7 @@
 //! Copy the selection under MANAGER, then perform external work unlocked.
 //! Callbacks may replace a tool, including by a tool with identical keys.
 
+mod cursor;
 mod pointer;
 
 use super::{events, running, tool_edit, MANAGER};
@@ -176,6 +177,8 @@ pub(super) struct Tool {
     inventory: i32,
     delete_key: bool,
     dimensions: Option<[i32; 2]>,
+    /// The mark of a terrain brush on the ground.
+    cursor: cursor::Cursor,
 }
 
 impl Tool {
@@ -194,6 +197,7 @@ impl Tool {
             inventory: 0,
             delete_key: true,
             dimensions: None,
+            cursor: Default::default(),
         }
     }
 
@@ -222,6 +226,7 @@ impl Tool {
 
     pub(super) fn close(self, cancelled: bool) {
         tool_edit::preview::clear();
+        cursor::remove(self.cursor);
         if self.choice.id == 4 {
             let previous = hand::release();
             if previous != 0 && Some(previous) != self.created {

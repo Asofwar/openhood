@@ -1621,6 +1621,7 @@ pub(super) mod tests {
             models: Vec::new(),
             ribbons: Vec::new(),
             beams: Vec::new(),
+            decals: Vec::new(),
         }
     }
 

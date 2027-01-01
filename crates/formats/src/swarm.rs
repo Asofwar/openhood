@@ -58,6 +58,8 @@ pub struct ParticleEffect {
     pub ribbons: Vec<Ribbon>,
     /// Kind 15 strips between the source and a separately positioned target.
     pub beams: Vec<Sprite>,
+    /// Kind 3 pictures on the ground of a lot.
+    pub decals: Vec<Decal>,
 }
 
 /// An authored instance of a particle emitter.
@@ -115,6 +117,7 @@ pub enum CommandTarget {
     Model(usize),
     Ribbon(usize),
     Beam(usize),
+    Decal(usize),
 }
 
 /// A complete child visual with independent LOD and clock inputs.
@@ -212,6 +215,7 @@ pub struct Library<'a> {
     models: Vec<&'a [u8]>,
     ribbons: Vec<&'a [u8]>,
     beams: Vec<&'a [u8]>,
+    decals: Vec<&'a [u8]>,
     visuals: Vec<&'a [u8]>,
     names: Vec<(&'a [u8], u32)>,
 }
@@ -236,6 +240,7 @@ impl<'a> Library<'a> {
         let mut models = Vec::new();
         let mut ribbons = Vec::new();
         let mut beams = Vec::new();
+        let mut decals = Vec::new();
         let mut particle_version = None;
         let mut sound_version = None;
         loop {
@@ -288,6 +293,9 @@ impl<'a> Library<'a> {
                 if kind == 15 {
                     beams.push(&input[start..reader.offset]);
                 }
+                if kind == 3 {
+                    decals.push(&input[start..reader.offset]);
+                }
             }
         }
         skip_resources(&mut reader)?;
@@ -316,6 +324,7 @@ impl<'a> Library<'a> {
             models,
             ribbons,
             beams,
+            decals,
             visuals,
             names,
         })
@@ -349,6 +358,7 @@ impl<'a> Library<'a> {
             model_rows: &self.models,
             ribbon_rows: &self.ribbons,
             beam_rows: &self.beams,
+            decal_rows: &self.decals,
             emitters: Vec::new(),
             sounds: Vec::new(),
             subvisuals: Vec::new(),
@@ -357,6 +367,7 @@ impl<'a> Library<'a> {
             models: Vec::new(),
             ribbons: Vec::new(),
             beams: Vec::new(),
+            decals: Vec::new(),
             particle_indices: HashMap::new(),
             sound_indices: HashMap::new(),
             meta_indices: HashMap::new(),
@@ -364,6 +375,7 @@ impl<'a> Library<'a> {
             model_indices: HashMap::new(),
             ribbon_indices: HashMap::new(),
             beam_indices: HashMap::new(),
+            decal_indices: HashMap::new(),
             visual_indices: HashMap::new(),
             visiting: HashSet::new(),
         }
@@ -635,6 +647,7 @@ struct VisualGraphReader<'a> {
     model_rows: &'a [&'a [u8]],
     ribbon_rows: &'a [&'a [u8]],
     beam_rows: &'a [&'a [u8]],
+    decal_rows: &'a [&'a [u8]],
     emitters: Vec<ParticleRecord>,
     sounds: Vec<SoundEffect>,
     subvisuals: Vec<VisualNode>,
@@ -643,6 +656,7 @@ struct VisualGraphReader<'a> {
     models: Vec<Model>,
     ribbons: Vec<Ribbon>,
     beams: Vec<Sprite>,
+    decals: Vec<Decal>,
     particle_indices: HashMap<usize, usize>,
     sound_indices: HashMap<usize, usize>,
     meta_indices: HashMap<usize, usize>,
@@ -650,6 +664,7 @@ struct VisualGraphReader<'a> {
     model_indices: HashMap<usize, usize>,
     ribbon_indices: HashMap<usize, usize>,
     beam_indices: HashMap<usize, usize>,
+    decal_indices: HashMap<usize, usize>,
     visual_indices: HashMap<usize, usize>,
     visiting: HashSet<usize>,
 }
@@ -688,6 +703,7 @@ impl VisualGraphReader<'_> {
             models: self.models,
             ribbons: self.ribbons,
             beams: self.beams,
+            decals: self.decals,
         })
     }
 
@@ -911,8 +927,25 @@ impl VisualGraphReader<'_> {
                 };
                 Ok(CommandTarget::Beam(id))
             }
+            3 => {
+                let id = match self.decal_indices.entry(index) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let data = self
+                            .decal_rows
+                            .get(index)
+                            .ok_or(Error::Invalid("decal index"))?;
+                        let Component::Decal(row) = read_component(3, 2, data)? else {
+                            return Err(Error::Invalid("decal row"));
+                        };
+                        let id = self.decals.len();
+                        self.decals.push(row);
+                        *entry.insert(id)
+                    }
+                };
+                Ok(CommandTarget::Decal(id))
+            }
             // `swarm::components` reads these rows, nothing runs them yet.
-            3 => Err(Error::Unsupported("decal component of the visual")),
             6 => Err(Error::Unsupported("camera shake component of the visual")),
             7 => Err(Error::Unsupported("camera component of the visual")),
             9 => Err(Error::Unsupported("screen filter component of the visual")),

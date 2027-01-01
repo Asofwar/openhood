@@ -128,6 +128,7 @@ impl Instance {
         visit(
             source,
             ParticleDrawable {
+                decal: false,
                 batch_id: -1,
                 override_set: Some(self.set),
                 sort_center: position,
