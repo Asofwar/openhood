@@ -345,15 +345,22 @@ impl Resources {
                 entries,
             )
         });
-        let baked_lot = scene_pipeline(
-            device,
-            &color_layout,
-            &shader,
-            ("shaded_baked_lot", "terrain_fog_vertex"),
-            None,
-            &vertex_layouts(false),
-            None,
-        );
+        // The walls of these models have no thickness: both sides lie in one
+        // plane, and only culling tells them apart.
+        let baked_lot = |cull| {
+            scene_pipeline(
+                device,
+                &color_layout,
+                &shader,
+                ("shaded_baked_lot", "terrain_fog_vertex"),
+                None,
+                &vertex_layouts(false),
+                Some(Mixing {
+                    cull: Some(cull),
+                    ..Mixing::solid()
+                }),
+            )
+        };
         let sim_pipeline = |entry, cull, blend, stencil, writes_depth| {
             let mixing = Mixing {
                 blend,
@@ -407,7 +414,7 @@ impl Resources {
                     }),
                 ))
             }),
-            baked_lot: Some(baked_lot.clone()),
+            baked_lot: Some(baked_lot(Face::Back)),
             baked_terrain_fog: Some(scene_pipeline(
                 device,
                 &color_layout,
@@ -516,7 +523,8 @@ impl Resources {
             ),
         };
         let probe_color = MaterialPipelines {
-            baked_lot: Some(baked_lot),
+            // The left-handed cameras of the cube turn the winding around.
+            baked_lot: Some(baked_lot(Face::Front)),
             ..scene_pipelines(
                 device,
                 &color_layout,
