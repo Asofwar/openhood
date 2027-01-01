@@ -1,7 +1,7 @@
 //! Default-scene registration shared by explicit entry and manager addition.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     sync::{Arc, Weak},
 };
 
@@ -11,7 +11,10 @@ use oh_formats::{
     lights::ObjectLights,
     lot::rooms::{classification_key, ExteriorRooms},
 };
-use oh_world::native_objects::{appearance::TRANSPARENT, NativeGroupFrame, NativeTransform};
+use oh_world::native_objects::{
+    appearance::{METEOR_SHADOW, TRANSPARENT},
+    GuidMap, NativeGroupFrame, NativeTransform,
+};
 
 use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READERS};
 use crate::model_frame::{CreatedModelV1, CreatedModelV4, LotLightV1, SlotModelV1};
@@ -871,28 +874,16 @@ pub(crate) fn object_overlays(
 /// Every plant after the first of a tree is a scene node of its own and needs
 /// a handle that no object has. The files of the lot do not have the plants
 /// that joined a saved tree in play, and no view has the files of other lots.
-fn number_plants(reader: &mut Reader) -> Option<()> {
-    let extra = |reader: &Reader, guid: u64| -> u32 {
+fn number_plants(reader: &mut Reader, owners: impl Iterator<Item = u64>) -> Option<()> {
+    for guid in owners {
         let plants = (reader.components.get(&guid)).and_then(|c| c.transfer.as_ref());
         let count = plants.map_or(0, |extras| extras.plants.len());
-        u32::try_from(count.saturating_sub(1)).unwrap_or(u32::MAX)
-    };
-    let grown: BTreeMap<_, _> = (reader.dynamic.keys().copied())
-        .chain(reader.world.displaced())
-        .chain(reader.kept_afar.iter().copied())
-        .filter_map(|guid| {
-            let count = extra(reader, guid);
-            if count == 0 {
-                return None;
-            }
-            let known = reader.plant_nodes.get(&guid).map_or(0, |&(_, count)| count);
-            (count > known).then_some((guid, count))
-        })
-        .filter(|&(guid, _)| reader.world.handle_for_guid(guid).is_some())
-        .collect();
-    for (guid, count) in grown {
-        let first = reader.world.reserve_scene_nodes(count)?;
-        reader.plant_nodes.insert(guid, (first, count));
+        let count = u32::try_from(count.saturating_sub(1)).unwrap_or(u32::MAX);
+        let known = reader.plant_nodes.get(&guid).map_or(0, |&(_, count)| count);
+        if count > known && reader.world.handle_for_guid(guid).is_some() {
+            let first = reader.world.reserve_scene_nodes(count)?;
+            reader.plant_nodes.insert(guid, (first, count));
+        }
     }
     Some(())
 }
@@ -931,123 +922,295 @@ fn plant_nodes(reader: &Reader, owner: CreatedModelV4) -> Option<Vec<CreatedMode
     Some((0..).zip(plants).map(node).collect())
 }
 
+type Plant = ([[f32; 4]; 4], f32);
+type Preview = (u64, NativeTransform);
+
+/// The rows of saved objects from the last frames. A town has thousands of
+/// plants that stand still. The world names each object that changed, and what
+/// the reader adds to a row is compared. Everything that depends on more, such
+/// as the camera, a parent or the clock, is made again in each frame.
+#[derive(Default)]
+pub(super) struct SavedRows {
+    view: Option<View>,
+    drawn: (u64, u64),
+    rows: GuidMap<SavedRow>,
+    /// How many rows the last frame had, for the room of the next list.
+    shown: usize,
+    #[cfg(test)]
+    pub(super) built: usize,
+}
+
+/// What the rows of all objects depend on.
+#[derive(PartialEq)]
+struct View {
+    lot: u64,
+    lots: BTreeSet<u64>,
+    forced: bool,
+}
+
+struct SavedRow {
+    placed: Option<(u64, i32, Option<i16>)>,
+    tree: Option<Tgi>,
+    plants: Vec<Plant>,
+    nodes: Vec<CreatedModelV4>,
+}
+
+/// What the reader has of a saved object that stands as the world says.
+struct Standing<'a> {
+    placed: Option<(u64, i32, Option<i16>)>,
+    tree: Option<Tgi>,
+    plants: &'a [Plant],
+}
+
+impl<'a> Standing<'a> {
+    /// `None` for an object whose row can change by itself.
+    fn of(reader: &'a Reader, guid: u64) -> Option<Self> {
+        if reader.dynamic.contains_key(&guid)
+            || reader.hand.hides(guid)
+            || reader.unmanaged.contains_key(&guid)
+            || reader.tool_history.removed.contains(&guid)
+            || !reader.cas_scene.world(guid)
+        {
+            return None;
+        }
+        let components = reader.components.get(&guid);
+        let extras = components.and_then(|c| c.transfer.as_ref());
+        if extras.is_some_and(|e| super::lot_state::modes::is_debug(e.model_flags)) {
+            return None;
+        }
+        Some(Self {
+            placed: (reader.locations.get(&guid)).map(|at| (at.lot, at.level, at.room)),
+            tree: components
+                .and_then(|c| c.tree.as_ref())
+                .map(|tree| tree.key),
+            plants: extras.map_or(&[], |extras| &extras.plants),
+        })
+    }
+
+    /// Whether nothing but this and the object itself is in the row.
+    fn is_all(&self, reader: &Reader, guid: u64) -> bool {
+        let Some(object) = (reader.world.handle_for_guid(guid)).and_then(|h| reader.world.get(h))
+        else {
+            return false;
+        };
+        let meteor = (reader.world.model_draw_state(guid))
+            .is_some_and(|state| state.visual_overrides.contains_key(&METEOR_SHADOW));
+        let named = self.tree.is_some()
+            || !object.spatial.tree
+            || object
+                .visual
+                .as_ref()
+                .is_some_and(super::lot_state::trees::is_plant);
+        !object.spatial.sim
+            && object.transform.is_some_and(|pose| pose.parent.is_none())
+            && !meteor
+            && named
+    }
+}
+
+impl SavedRows {
+    /// Forgets the rows of a different view and of the objects that changed.
+    fn follow(&mut self, reader: &Reader, lot: u64) {
+        let same = self.view.as_ref().is_some_and(|view| {
+            view.lot == lot
+                && view.forced == crate::scene_picture::force_visibility()
+                && view.lots == reader.lot_ids
+        });
+        match reader.world.drawn_since(self.drawn).filter(|_| same) {
+            Some(changed) => {
+                for guid in changed {
+                    self.rows.remove(&guid);
+                }
+            }
+            None => {
+                self.rows.clear();
+                self.view = Some(View {
+                    lot,
+                    lots: reader.lot_ids.clone(),
+                    forced: crate::scene_picture::force_visibility(),
+                });
+            }
+        }
+        self.drawn = reader.world.drawn();
+    }
+
+    fn holds(&self, reader: &Reader, guid: u64) -> bool {
+        self.rows.get(&guid).is_some_and(|row| {
+            Standing::of(reader, guid).is_some_and(|now| {
+                row.placed == now.placed && row.tree == now.tree && row.plants == now.plants
+            })
+        })
+    }
+
+    fn keep(&mut self, reader: &Reader, guid: u64, nodes: &[CreatedModelV4]) {
+        let standing = Standing::of(reader, guid).filter(|now| now.is_all(reader, guid));
+        if let Some(now) = standing {
+            let row = SavedRow {
+                placed: now.placed,
+                tree: now.tree,
+                plants: now.plants.to_vec(),
+                nodes: nodes.to_vec(),
+            };
+            self.rows.insert(guid, row);
+        }
+    }
+}
+
 pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV4>> {
-    use oh_world::native_objects::appearance::METEOR_SHADOW;
     let now = crate::game_time::shader_seconds();
     let preview = crate::user_tools::input::preview_target().filter(|(owner, ..)| *owner == lot);
     let mut readers = READERS.lock().ok()?;
     let Some(reader) = &mut readers.active else {
         return Some(Vec::new());
     };
-    number_plants(reader)?;
-    let reader = &*reader;
-    let preview = preview.filter(|_| !reader.cas_scene.camera());
-    let mut nodes = reader
+    let cas = reader.cas_scene.camera();
+    let preview = (preview.filter(|_| !cas)).map(|(_, id, pose)| (id, pose));
+    let previewed = |guid: u64| preview.as_ref().is_some_and(|(id, _)| *id == guid);
+    let mut saved = std::mem::take(&mut reader.saved_rows);
+    if !cas {
+        saved.follow(reader, lot);
+    }
+    let mut owners = reader
         .dynamic
         .keys()
         .copied()
         .chain(reader.world.displaced())
         .chain(
-            preview
-                .map(|(_, id, ..)| id)
+            (preview.iter().map(|(id, _)| *id))
                 .filter(|id| !reader.dynamic.contains_key(id) && !reader.world.is_displaced(*id)),
         )
-        .filter(|&guid| {
-            !placed_elsewhere(reader, guid, lot)
-                || preview.is_some_and(|(_, id, ..)| id == guid)
-                || reader.cas_scene.camera()
-        })
+        .filter(|&guid| !placed_elsewhere(reader, guid, lot) || previewed(guid) || cas)
         // The view of its own lot has the row of the object. The filter
         // above has left out all of these, also one that was moved.
-        .chain(reader.kept_afar.iter().copied().filter(|&guid| {
-            kept_elsewhere(reader, guid, lot) && !preview.is_some_and(|(_, id, ..)| id == guid)
-        }))
-        .filter_map(|guid| {
-            let handle = reader.world.handle_for_guid(guid)?;
-            let object = reader.world.get(handle)?;
-            // A tree has a Tree component instead of a Model.
-            let tree = object.spatial.tree && !object.spatial.model;
-            if object.spatial.sim
-                || !(object.spatial.model || tree)
-                || reader.tool_history.removed.contains(&guid)
-            {
-                return None;
-            }
-            let key = match tree {
-                true => object.catalog?,
-                false => reader.world.saved_model_source(guid)?,
-            };
-            let dynamic = reader.dynamic.get(&guid);
-            // [`slot_models`] has the saved things on a Sim without a Location.
-            if dynamic.is_none() && object.location.is_none() {
-                return None;
-            }
-            let (world, level, room) =
-                if let Some((_, _, pose)) = preview.filter(|(_, id, ..)| *id == guid) {
-                    // A newly bought model is already published but has not entered
-                    // the lot manager. Render it without registering a footprint.
-                    if dynamic.is_some_and(|d| !d.published) || reader.hand.hides(guid) {
-                        return None;
-                    }
-                    let (level, room) = preview_floor(reader, guid, lot, &pose);
-                    let world = axes(&pose);
-                    (world, level, i32::from(room.unwrap_or(-1)))
-                } else {
-                    let (level, room) = object_floor(reader, guid, lot)?;
-                    if !model_visible(reader, guid) {
-                        return None;
-                    }
-                    let pose = reader.world.world_pose(guid)?;
-                    (
-                        [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
-                        level,
-                        room,
-                    )
-                };
-            // Location event 0x11 copies Location bit 0 to VisualState bit 2.
-            let allow_hiding = !dynamic.is_some_and(|d| d.disallow_hiding)
-                && object.location.is_some_and(|v| v.flags & 1 != 0);
-            let model = CreatedModelV1 {
-                guid,
-                handle,
-                instance: key.instance,
-                type_id: key.type_id,
-                group: key.group,
-                level,
-                room,
-                allow_hiding: u32::from(allow_hiding),
-                world,
-            };
-            let shadow = reader
-                .world
-                .model_draw_state(guid)
-                .and_then(|state| state.visual_overrides.get(&METEOR_SHADOW))
-                .filter(|data| data.len() == 7);
-            let mut meteor = [0.; 8];
-            if let Some(fields) = shadow {
-                meteor[..7].copy_from_slice(fields);
-                meteor[7] = now;
-            }
-            let node = CreatedModelV4 {
-                model,
-                has_meteor: u32::from(shadow.is_some()),
-                meteor,
-                catalog_type: object.catalog.map_or(0, |key| key.type_id),
-                catalog_group: object.catalog.map_or(0, |key| key.group),
-                catalog_instance: object.catalog.map_or(0, |key| key.instance),
-                parent: (object.transform)
-                    .and_then(|pose| pose.parent)
-                    .map_or(0, |parent| parent.guid),
-            };
-            match tree {
-                true => plant_nodes(reader, node),
-                false => Some(vec![node]),
-            }
+        .chain(
+            (reader.kept_afar.iter().copied())
+                .filter(|&guid| placed_elsewhere(reader, guid, lot) && !previewed(guid)),
+        )
+        .map(|guid| {
+            let held = !cas && !previewed(guid) && saved.holds(reader, guid);
+            (guid, held)
         })
-        .flatten()
         .collect::<Vec<_>>();
-    nodes.sort_by_key(|node| node.model.guid);
+    owners.sort_by_key(|&(guid, _)| guid);
+    let unheld = owners.iter().filter(|(_, held)| !held);
+    number_plants(reader, unheld.map(|&(guid, _)| guid))?;
+    let mut nodes = Vec::with_capacity(saved.shown);
+    for &(guid, held) in &owners {
+        if held {
+            nodes.extend_from_slice(&saved.rows[&guid].nodes);
+            continue;
+        }
+        #[cfg(test)]
+        {
+            saved.built += 1;
+        }
+        let rows = rows_of(reader, guid, lot, preview.as_ref(), now).unwrap_or_default();
+        if !cas && !previewed(guid) {
+            saved.keep(reader, guid, &rows);
+        }
+        nodes.extend(rows);
+    }
+    // No test can leave a stale row in the picture.
+    #[cfg(test)]
+    {
+        let rows = |&(guid, _): &(u64, bool)| rows_of(reader, guid, lot, preview.as_ref(), now);
+        let fresh: Vec<_> = owners.iter().filter_map(rows).flatten().collect();
+        assert_eq!(nodes, fresh, "a stale row");
+    }
+    saved.shown = nodes.len();
+    reader.saved_rows = saved;
     Some(nodes)
+}
+
+/// The rows of one object in the view of the lot. What they depend on besides
+/// the object itself belongs to [`Standing`] or [`View`].
+fn rows_of(
+    reader: &Reader,
+    guid: u64,
+    lot: u64,
+    preview: Option<&Preview>,
+    now: f32,
+) -> Option<Vec<CreatedModelV4>> {
+    let handle = reader.world.handle_for_guid(guid)?;
+    let object = reader.world.get(handle)?;
+    // A tree has a Tree component instead of a Model.
+    let tree = object.spatial.tree && !object.spatial.model;
+    if object.spatial.sim
+        || !(object.spatial.model || tree)
+        || reader.tool_history.removed.contains(&guid)
+    {
+        return None;
+    }
+    let key = match tree {
+        true => object.catalog?,
+        false => reader.world.saved_model_source(guid)?,
+    };
+    let dynamic = reader.dynamic.get(&guid);
+    // [`slot_models`] has the saved things on a Sim without a Location.
+    if dynamic.is_none() && object.location.is_none() {
+        return None;
+    }
+    let (world, level, room) = if let Some((_, pose)) = preview.filter(|(id, _)| *id == guid) {
+        // A newly bought model is already published but has not entered
+        // the lot manager. Render it without registering a footprint.
+        if dynamic.is_some_and(|d| !d.published) || reader.hand.hides(guid) {
+            return None;
+        }
+        let (level, room) = preview_floor(reader, guid, lot, pose);
+        let world = axes(pose);
+        (world, level, i32::from(room.unwrap_or(-1)))
+    } else {
+        let (level, room) = object_floor(reader, guid, lot)?;
+        if !model_visible(reader, guid) {
+            return None;
+        }
+        let pose = reader.world.world_pose(guid)?;
+        (
+            [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
+            level,
+            room,
+        )
+    };
+    // Location event 0x11 copies Location bit 0 to VisualState bit 2.
+    let allow_hiding = !dynamic.is_some_and(|d| d.disallow_hiding)
+        && object.location.is_some_and(|v| v.flags & 1 != 0);
+    let model = CreatedModelV1 {
+        guid,
+        handle,
+        instance: key.instance,
+        type_id: key.type_id,
+        group: key.group,
+        level,
+        room,
+        allow_hiding: u32::from(allow_hiding),
+        world,
+    };
+    let shadow = reader
+        .world
+        .model_draw_state(guid)
+        .and_then(|state| state.visual_overrides.get(&METEOR_SHADOW))
+        .filter(|data| data.len() == 7);
+    let mut meteor = [0.; 8];
+    if let Some(fields) = shadow {
+        meteor[..7].copy_from_slice(fields);
+        meteor[7] = now;
+    }
+    let node = CreatedModelV4 {
+        model,
+        has_meteor: u32::from(shadow.is_some()),
+        meteor,
+        catalog_type: object.catalog.map_or(0, |key| key.type_id),
+        catalog_group: object.catalog.map_or(0, |key| key.group),
+        catalog_instance: object.catalog.map_or(0, |key| key.instance),
+        parent: (object.transform)
+            .and_then(|pose| pose.parent)
+            .map_or(0, |parent| parent.guid),
+    };
+    let rows = match tree {
+        true => plant_nodes(reader, node)?,
+        false => vec![node],
+    };
+    Some(rows)
 }
 
 /// A saved child can have neither a Location nor a lot manager. Visit slot
