@@ -161,7 +161,7 @@ impl Look {
                 let area = |[width, height]: [u32; 2]| width as usize * height as usize;
                 // What covers the skin has half the edges and one channel.
                 let garment = map.garment().map(|_| size.map(|edge| (edge / 2).max(1)));
-                color_map_bytes(size) + garment.map_or(0, area)
+                color_map_bytes(size, map.is_packed()) + garment.map_or(0, area)
             };
             colors.maps.iter().map(bytes).sum()
         });
@@ -588,37 +588,38 @@ mod tests {
     fn a_look_counts_all_that_its_maps_hold_in_each_level() -> Result<()> {
         let render = crate::saved_scene::SavedSceneRenderer::open()?;
         let gpu = (&render.device, &render.queue);
-        let compositor = Compositor::new(gpu.0, 16 << 20);
+        let compositor = Compositor::new(gpu.0, 64 << 20);
         let resident = || -> Result<usize> {
             gpu.0.poll(wgpu::PollType::wait_indefinitely())?;
             Ok(compositor.resident_bytes())
         };
-        // The edges get odd on the way down.
-        let [width, height] = [1026, 66];
-        let base = PreparedTexture {
+        let base = |[width, height]: [u32; 2]| PreparedTexture {
             size: [width, height],
             row_pitch: width * 4,
             layout: PixelLayout::Rgba8,
             data: vec![255; (width * height * 4) as usize],
         };
+        // The edges get odd on the way down, or too short for whole blocks.
+        // The second map turns even where the full one is not.
+        let bases = [[1026, 66], [1025, 64], [1024, 512], [1024, 24]].map(base);
         let appearance = Arc::new(parts_test::appearance()?);
         let slot = MaterialSlot {
             part: appearance.character.outfit_key,
             variant: None,
             map: Map::Color,
         };
-        let recipe = Recipe {
-            slot,
-            base: &base,
-            layers: &[],
-        };
-        let colors = Colors {
-            maps: vec![
-                Arc::new(compositor.compose_skin(gpu.0, gpu.1, &recipe)?),
-                Arc::new(compositor.compose(gpu.0, gpu.1, &recipe)?),
-            ],
-            slots: vec![slot; 2],
-        };
+        let mut maps = Vec::new();
+        for base in &bases {
+            let recipe = Recipe {
+                slot,
+                base,
+                layers: &[],
+            };
+            maps.push(Arc::new(compositor.compose_skin(gpu.0, gpu.1, &recipe)?));
+            maps.push(Arc::new(compositor.compose(gpu.0, gpu.1, &recipe)?));
+        }
+        let slots = vec![slot; maps.len()];
+        let colors = Colors { maps, slots };
         let look = Look::new(appearance, colors.clone(), false);
         let full = resident()?;
         assert_eq!(look.bytes[0], full);
