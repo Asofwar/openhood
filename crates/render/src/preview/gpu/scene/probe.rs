@@ -687,6 +687,7 @@ mod tests {
     fn quad() -> PreparedMesh {
         let corners = [[-4., 26.], [4., 26.], [4., 34.], [-4., 34.]];
         PreparedMesh {
+            takes_lamps: true,
             vertices: corners
                 .map(|[x, y]| Vertex {
                     position: [x, y, 8.],

@@ -42,6 +42,7 @@ pub use pools::{PoolMaterial, PoolMaterialSource};
 mod probe;
 mod probe_mips;
 mod resources;
+pub use resources::{ObjectLamp, MAX_OBJECT_LAMPS};
 mod sky;
 mod snapshot;
 mod timing;
@@ -227,6 +228,12 @@ impl SceneRenderer {
             refraction: Mutex::new(None),
             mirror: Default::default(),
         })
+    }
+
+    /// Replaces the list of lamps that the instances of the next frame point into:
+    /// see [`Instance::with_lamps`](super::super::Instance::with_lamps).
+    pub fn set_object_lamps(&self, queue: &Queue, lamps: &[ObjectLamp]) {
+        self.resources.set_object_lamps(queue, lamps);
     }
 
     /// Disable the main scene submission or retain all its draws while
@@ -1478,6 +1485,7 @@ mod tests {
         let preview = PreviewRenderer::new(&device, &queue);
         let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
         let mesh = PreparedMesh {
+            takes_lamps: true,
             vertices: [[0., 0.], [1., 0.], [0., 1.]]
                 .map(|[x, y]| Vertex {
                     position: [x, y, 0.],
@@ -1578,6 +1586,7 @@ mod tests {
             })
         };
         let mesh = PreparedMesh {
+            takes_lamps: true,
             vertices: [plane(0.), plane(1.)].concat(),
             triangles: vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
             lines: vec![0, 1],

@@ -27,6 +27,11 @@ struct SceneLight {
 @group(2) @binding(5) var terrain_shadow_sampler: sampler_comparison;
 @group(2) @binding(6) var exterior_diffuse_cube: texture_cube<f32>;
 @group(2) @binding(7) var exterior_diffuse_sampler: sampler;
+struct ObjectLamp {
+    direction: vec4<f32>,
+    color: vec4<f32>,
+}
+@group(2) @binding(8) var<storage, read> object_lamps: array<ObjectLamp>;
 @group(1) @binding(5) var material_bloom_sampler: sampler;
 
 @group(1) @binding(12) var roof_noise: texture_2d<f32>;
@@ -137,6 +142,17 @@ var<private> cutout: f32 = 0.3;
 // Minus one in the mirrored views of a reflection capture.
 var<private> winding: f32 = 1.0;
 
+// The lamps that the lot chose for this object. Each lights the sides that face it.
+fn lamp_light(lamps: vec2<f32>, normal: vec3<f32>) -> vec3<f32> {
+    var light = vec3(0.0);
+    let first = u32(lamps.x);
+    for (var i = 0u; i < u32(lamps.y); i++) {
+        let lamp = object_lamps[first + i];
+        light += lamp.color.rgb * clamp(dot(normal, lamp.direction.xyz), 0.0, 1.0);
+    }
+    return light;
+}
+
 // Lights a main-pass surface with the exterior rig once the diffuse probe exists:
 // probe ambient plus the authored sun color times the cosine term.
 fn shade_exterior_material(
@@ -148,9 +164,10 @@ fn shade_exterior_material(
     let lot_normal = select(-normal, normal, front);
     if color.a < cutout { discard; }
     let cosine = max(dot(lot_normal, sunlight.toward_light.xyz), 0.0);
+    let lamps = lamp_light(input.lamps, lot_normal);
     if sunlight.diffuse_probe.x <= 0.0 {
         let fallback = 0.58 * cosine * sunlight.sun_color.w;
-        return color.rgb * (0.42 * sunlight.probe_light.x + fallback * visibility)
+        return color.rgb * (0.42 * sunlight.probe_light.x + fallback * visibility + lamps)
             - direct_subtraction * fallback;
     }
     let direct = cosine * sunlight.sun_color.rgb;
@@ -158,7 +175,8 @@ fn shade_exterior_material(
         exterior_diffuse_cube, exterior_diffuse_sampler,
         rotate_y(lot_normal, sunlight.diffuse_probe.yz), 0.0,
     ).rgb * sunlight.diffuse_probe.x;
-    return color.rgb * (adjusted_probe(ambient) + direct * visibility) - direct_subtraction * direct;
+    return color.rgb * (adjusted_probe(ambient) + direct * visibility + lamps)
+        - direct_subtraction * direct;
 }
 
 // Lights a wall top cap like the game's WallTop effect: the exterior light of an

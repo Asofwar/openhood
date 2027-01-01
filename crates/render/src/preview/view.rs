@@ -1023,6 +1023,15 @@ impl Instance {
         self
     }
 
+    /// Lights an instance outdoors with `count` lamps from `first` on in the list
+    /// of [`SceneRenderer::set_object_lamps`](super::SceneRenderer::set_object_lamps).
+    pub fn with_lamps(mut self, [first, count]: [u32; 2]) -> Self {
+        if self.transform.interior_light[3] == 0. {
+            self.transform.interior_direction = [first as f32, count as f32, 0.];
+        }
+        self
+    }
+
     /// Returns the room light assigned by [`Self::with_interior_light`].
     pub fn interior_light(&self) -> Option<[f32; 3]> {
         let [r, g, b, flag] = self.transform.interior_light;

@@ -18,13 +18,15 @@ use oh_formats::{
     types,
 };
 use oh_render::preview::{
-    CameraView, Instance, MipLevels, MirrorGlass, PrecipitationDraw, PreparedTexture, ViewFrustum,
-    SHADOWLESS,
+    CameraView, Instance, MipLevels, MirrorGlass, ObjectLamp, PrecipitationDraw, PreparedTexture,
+    ViewFrustum, MAX_OBJECT_LAMPS, SHADOWLESS,
 };
 use oh_vfs::Vfs;
 use oh_world::lot::LotSpec;
 use oh_world::lot_detail::{ModelNode, PrimaryModel};
+use oh_world::lot_lighting::{outdoor_lamps, RigLight};
 
+use super::installed::room_lights::OutdoorLights;
 use super::interior_lightmap_solver::SolverLightmaps;
 use super::interior_lightmaps::{LightmapRooms, LightmapSource, DEFAULT_AMBIENT};
 use crate::viewer_data::{
@@ -250,6 +252,17 @@ pub fn read_image(vfs: &Vfs, key: Tgi, textures: TextureOptions) -> Result<Prepa
     read_texture(vfs, key, textures)
 }
 
+/// Adds the lamps of one object to the list of the scene. Returns the first and
+/// their number, none of them once the list is full.
+fn add_lamps(list: &mut Vec<ObjectLamp>, lamps: &[RigLight]) -> [u32; 2] {
+    if lamps.is_empty() || list.len() + lamps.len() > MAX_OBJECT_LAMPS {
+        return [0; 2];
+    }
+    let first = list.len() as u32;
+    list.extend((lamps.iter()).map(|lamp| ObjectLamp::new(lamp.direction, lamp.color)));
+    [first, lamps.len() as u32]
+}
+
 #[derive(Clone)]
 struct Placement {
     native_id: Option<u64>,
@@ -258,6 +271,8 @@ struct Placement {
     level: u32,
     in_room: bool,
     light_generation: Option<u64>,
+    /// The lamps that light it outdoors, as of that generation.
+    lamps: Vec<RigLight>,
     key: Tgi,
     position: Vec3,
     scale: f32,
@@ -971,6 +986,40 @@ impl LotObjects {
         }
     }
 
+    /// Points the instances outdoors at the lamps that light them, which `list`
+    /// collects for the scene. A placement looks for its lamps again once it
+    /// moved or a light outdoors changed.
+    pub(super) fn apply_outdoor_lamps(
+        &mut self,
+        frame: &mut ObjectFrame,
+        source: &SolverLightmaps<'_>,
+        outdoors: &OutdoorLights,
+        list: &mut Vec<ObjectLamp>,
+    ) {
+        for instance in (frame.groups.iter_mut()).flat_map(|group| &mut group.instances) {
+            let placement = &mut self.placements[instance.placement_index];
+            if placement.in_room
+                || instance.transform.uses_billboard_frames()
+                || instance.transform.is_meteor_shadow()
+            {
+                continue;
+            }
+            if placement.light_generation != Some(outdoors.change) {
+                let model = &frame.models[&instance.model];
+                let mesh = &model.lods[0].mesh;
+                let center = placement.transform.transform_point(mesh.center);
+                let lit = mesh.takes_lamps && source.outdoors(placement.level, center);
+                placement.lamps = match lit {
+                    true => outdoor_lamps(&outdoors.lights, center, false),
+                    false => Vec::new(),
+                };
+                placement.light_generation = Some(outdoors.change);
+            }
+            let span = add_lamps(list, &placement.lamps);
+            instance.transform = instance.transform.with_lamps(span);
+        }
+    }
+
     /// Marks placements hidden with lowered walls.
     pub(super) fn set_wall_objects(&mut self, walls: WallObjects) {
         self.wall_objects = walls;
@@ -1461,6 +1510,7 @@ impl LotObjects {
                 level: object.level,
                 in_room: object.room.is_some(),
                 light_generation: None,
+                lamps: Vec::new(),
                 key: object.model.0,
                 position,
                 scale: object.scale,
@@ -2268,6 +2318,7 @@ fn select_lod(
 mod tests {
     use super::*;
     use oh_vfs::GameInstall;
+    use oh_world::lot_lighting::OUTDOOR_LAMPS;
 
     #[test]
     fn authored_ranges_keep_the_detailed_lod_until_the_model_switches() {
@@ -2824,6 +2875,72 @@ mod tests {
         assert_eq!(base.data, expected.data);
         assert_eq!(levels, Some(&expected.srgb_mip_chain()));
         assert_eq!(levels.map(Vec::len), Some(3));
+        Ok(())
+    }
+
+    #[test]
+    fn an_object_outdoors_takes_the_lamps_near_it() -> Result<()> {
+        use crate::lot_data::demo;
+        use oh_world::lot_lighting::{Light, LightShape, LightState, RoomLight};
+        let mut lot = demo::courtyard();
+        lot.objects.truncate(1);
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        objects.placements[0].in_room = false;
+        let mut server = AssetServer::new(Vfs::new(Vec::new())?, 1, 1024)?;
+        server.register(|_, key| {
+            let mut lods = demo::model(key)?.unwrap();
+            for colors in &mut lods[0].colors {
+                colors.clear();
+            }
+            let (radius, fade) = (2., None);
+            Ok(LoadedAsset::new(ObjectModel { lods, radius, fade }, 1))
+        })?;
+        let [x, y, z] = objects.placements[0].position.to_array();
+        let view = CameraView::look_at([x + 6., y + 3., z], [x, y, z], 1., [0.1, 100.])?;
+        let mut frame = loop {
+            let frame = objects.update(&server, &view);
+            if !frame.groups.is_empty() {
+                break frame;
+            }
+            std::thread::yield_now();
+        };
+        let job = oh_world::lot_lighting_job::LotLightingJob::new(
+            Vec::new(),
+            &BTreeSet::new(),
+            0,
+            false,
+            0,
+        );
+        let source = SolverLightmaps::new(&job, 0);
+        let bulb = RoomLight {
+            light: Light {
+                position: [x, y + 3., z],
+                intensity: 40.,
+                gain: 1.,
+                color: [1.; 3],
+            },
+            shape: LightShape::BareBulb,
+            state: LightState::new(3, [1.; 3], true),
+        };
+        let mut outdoors = OutdoorLights {
+            lights: vec![bulb],
+            change: 1,
+        };
+        let mut lamps = |frame: &mut ObjectFrame, objects: &mut LotObjects, change, on| {
+            outdoors.change = change;
+            outdoors.lights[0].state.on = on;
+            let mut list = vec![ObjectLamp::default(); OUTDOOR_LAMPS];
+            objects.apply_outdoor_lamps(frame, &source, &outdoors, &mut list);
+            let instance = &frame.groups[0].instances[0];
+            let span = [OUTDOOR_LAMPS as u32, (list.len() - OUTDOOR_LAMPS) as u32];
+            let lit = objects.placements[0].transform.with_lamps(span);
+            let points = format!("{:?}", instance.transform) == format!("{lit:?}");
+            (list.len() - OUTDOOR_LAMPS, points)
+        };
+        assert_eq!(lamps(&mut frame, &mut objects, 1, true), (1, true));
+        assert_eq!(lamps(&mut frame, &mut objects, 2, false).0, 0);
+        objects.placements[0].in_room = true;
+        assert_eq!(lamps(&mut frame, &mut objects, 3, true).0, 0);
         Ok(())
     }
 
