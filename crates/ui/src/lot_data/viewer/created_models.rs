@@ -81,7 +81,10 @@ fn show(
     placements: &[CreatedPlacement],
     contact: impl Fn(Tgi) -> Option<Contact>,
 ) -> Result<usize> {
-    for product in placements.iter().filter_map(|node| node.catalog) {
+    // The plants of a group are one product in a row.
+    let mut products: Vec<_> = placements.iter().filter_map(|node| node.catalog).collect();
+    products.dedup();
+    for product in products {
         objects.learn_wall_object(product, || contact(product));
     }
     objects.set_created_models(placements)
