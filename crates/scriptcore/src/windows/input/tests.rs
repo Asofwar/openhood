@@ -128,6 +128,117 @@ fn hover_list_routes_duplicate_labels_by_cell_and_releases_the_borrowed_frame() 
 }
 
 #[test]
+fn list_of_a_modal_dialog_marks_and_chooses_a_row_below_the_dialog() {
+    let (windows, handle) = list(1, u32::MAX);
+    let (dialog, under) = {
+        let mut r = lock(&windows);
+        let dialog = child(&mut r, MAIN_WINDOW, WINDOW_CLASS, [0., 0., 400., 60.]);
+        // A control below the dialog, covered by the list while it is open.
+        let under = child(&mut r, MAIN_WINDOW, BUTTON_CLASS, [0., 80., 200., 130.]);
+        r.windows.get_mut(&under).unwrap().events.extend([DOWN, UP]);
+        r.windows
+            .get_mut(&MAIN_WINDOW)
+            .unwrap()
+            .children
+            .retain(|&h| h != handle);
+        r.windows.get_mut(&dialog).unwrap().children.push(handle);
+        r.windows.get_mut(&handle).unwrap().parent = Some(dialog);
+        r.modals.push(dialog);
+        (dialog, under)
+    };
+    let events = RefCell::new(Vec::new());
+    let disable = std::cell::Cell::new(false);
+    let callback = |event: UiEvent| {
+        assert_ne!(event.window, under);
+        events.borrow_mut().push((event.kind, event.second));
+        if disable.get() && event.kind == combo::CHANGE {
+            lock(&windows).windows.get_mut(&handle).unwrap().flags &= !2;
+        }
+        1
+    };
+    let router = Router {
+        windows: &windows,
+        callback: &callback,
+    };
+    let click = |x, y| {
+        router.pointer(pointer_at(DOWN, x, y));
+        let pressed = events.take();
+        router.pointer(pointer_at(UP, x, y));
+        assert!(events.take().is_empty());
+        pressed
+    };
+    let value = || combo::invoke(&windows, &|_| 0, handle, 7, 0, None);
+    let closed = || {
+        assert_eq!(lock(&windows).input.open_combo(), None);
+        assert_eq!(router.slot(MOUSE).capture, None);
+    };
+
+    assert_eq!(click(20., 30.), [(combo::OPENED, 1)]);
+    let grid = router.slot(MOUSE).capture.unwrap();
+    let fills = || {
+        let r = lock(&windows);
+        let inner = r.windows[&grid].grid.inner.unwrap();
+        let mut rows: Vec<_> = r.windows[&inner]
+            .children
+            .iter()
+            .map(|h| &r.windows[h])
+            .collect();
+        rows.sort_by(|a, b| a.actual.unwrap()[1].total_cmp(&b.actual.unwrap()[1]));
+        rows.iter()
+            .map(|w| w.word_or(hud::FILL_COLOR, 0))
+            .collect::<Vec<_>>()
+    };
+    let plain = fills();
+    assert_eq!(plain.len(), 3);
+    assert_eq!(plain[1], plain[2]);
+    router.pointer(pointer_at(MOVE, 20., 99.));
+    let marked = fills();
+    assert_eq!(marked[..2], plain[..2]);
+    assert!(!plain.contains(&marked[2]));
+    {
+        let r = lock(&windows);
+        assert_eq!(r.modal_target(Some(grid)), Some(grid));
+        assert_eq!(r.modal_target(Some(under)), Some(dialog));
+    }
+    let chosen = [(combo::CHANGE, 2), (combo::TOOLTIP, 2), (combo::OPENED, 0)];
+    assert_eq!(click(20., 99.), chosen);
+    assert_eq!(value(), 2);
+    closed();
+
+    // A press outside closes the list and changes nothing.
+    assert_eq!(click(20., 30.), [(combo::OPENED, 1)]);
+    let kept = [(combo::TOOLTIP, 2), (combo::OPENED, 0)];
+    assert_eq!(click(300., 250.), kept);
+    assert_eq!(value(), 2);
+    closed();
+
+    // A newer dialog takes the input from the list of the one below it.
+    assert_eq!(click(20., 30.), [(combo::OPENED, 1)]);
+    let grid = router.slot(MOUSE).capture.unwrap();
+    {
+        let mut r = lock(&windows);
+        let newer = child(&mut r, MAIN_WINDOW, WINDOW_CLASS, [300., 200., 400., 300.]);
+        r.modals.push(newer);
+        assert_eq!(r.modal_target(Some(grid)), Some(newer));
+        r.modals.pop();
+    }
+
+    assert_eq!(click(300., 250.), kept);
+
+    // Pressing the combo box and letting go over a row chooses nothing.
+    router.pointer(pointer_at(DOWN, 20., 30.));
+    router.pointer(pointer_at(UP, 20., 50.));
+    assert_eq!(events.take(), [(combo::OPENED, 1)]);
+
+    // The script may disable the combo box that has just changed.
+    disable.set(true);
+    router.pointer(pointer_at(MOVE, 20., 55.));
+    let first = [(combo::CHANGE, 0), (combo::TOOLTIP, 0), (combo::OPENED, 0)];
+    assert_eq!(click(20., 50.), first);
+    closed();
+}
+
+#[test]
 fn list_focus_loss_detach_and_disabled_or_empty_controls_leave_no_grid() {
     let (windows, handle) = list(6, u32::MAX);
     let events = RefCell::new(Vec::new());
