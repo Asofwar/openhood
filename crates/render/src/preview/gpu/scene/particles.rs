@@ -158,10 +158,10 @@ impl ParticleSprite {
         view.aabb_visible([min.to_array(), max.to_array()])
     }
 
-    /// Corners in clip space, or in lot space without a matrix.
+    /// Corners in the clip space of the view, or in lot space without one.
     fn vertices(
         &self,
-        matrix: Option<Mat4>,
+        view: Option<&CameraView>,
         basis: Option<&ParticleVelocityBasis>,
         camera: &ParticleVelocityBasis,
         eye: Vec3,
@@ -191,8 +191,13 @@ impl ParticleSprite {
         // A sprite that faces the camera has one depth. Rounded at each corner
         // instead, two sprites at one place would cut through each other.
         // Lot space has no such depth: its Z is a direction of the world.
-        let facing = matrix.is_some() && self.ribbon.is_none() && self.velocity_basis.is_none();
-        let matrix = matrix.unwrap_or(Mat4::IDENTITY);
+        // In a mirror depth grows from the glass, so each corner keeps its own.
+        let facing = self.ribbon.is_none()
+            && self.velocity_basis.is_none()
+            && view.is_some_and(|view| !view.for_mirror);
+        let matrix = view.map_or(Mat4::IDENTITY, |view| {
+            Mat4::from_cols_array_2d(&view.matrix)
+        });
         let center = matrix * Vec3::from_array(self.position).extend(1.);
         [0, 2, 1, 1, 2, 3].map(|i| {
             let (position, color) = points[i];
@@ -466,7 +471,6 @@ impl ParticlePass {
         if sprites.is_empty() && masks.is_empty() {
             return Ok(());
         }
-        let matrix = Mat4::from_cols_array_2d(&camera.matrix);
         let camera_basis = ParticleVelocityBasis {
             axes: ParticleVelocityBasis::camera_axes(camera)?,
             align: ParticleAlign::Camera,
@@ -491,13 +495,8 @@ impl ParticlePass {
                 "particle image exceeds device dimensions"
             );
             // The pick shader needs the lot-space position for ray intersection.
-            let transform = owner.is_none().then_some(matrix);
-            let corners = sprite.vertices(
-                transform,
-                sprite.velocity_basis.as_ref(),
-                &camera_basis,
-                eye,
-            );
+            let view = owner.is_none().then_some(camera);
+            let corners = sprite.vertices(view, sprite.velocity_basis.as_ref(), &camera_basis, eye);
             if let (ParticleBlend::Fluid(fluid), None) = (&sprite.blend, owner) {
                 // A sprite nobody sees must not cost a copy of the scene.
                 if fluid::out_of_view(&corners) {
@@ -599,7 +598,6 @@ impl ParticlePass {
         if shown.is_empty() {
             return Ok(None);
         }
-        let matrix = Mat4::from_cols_array_2d(&view.matrix);
         let eye = Vec3::from(view.eye());
         let facing = ParticleVelocityBasis {
             axes: ParticleVelocityBasis::camera_axes(view)?,
@@ -614,7 +612,7 @@ impl ParticlePass {
                 .map(|basis| basis.seen_by(view))
                 .transpose()?;
             let first = u32::try_from(vertices.len())?;
-            vertices.extend(sprite.vertices(Some(matrix), basis.as_ref(), &facing, eye));
+            vertices.extend(sprite.vertices(Some(view), basis.as_ref(), &facing, eye));
             let end = u32::try_from(vertices.len())?;
             let state = (sprite.blend, sprite.batch_id);
             append_batch(&mut batches, sprite.key, state, first..end);
@@ -846,8 +844,55 @@ mod tests {
         // The drawn sprite has the one depth of its centre.
         let matrix = Mat4::from_cols_array_2d(&view.matrix);
         let center = matrix * Vec3::from_array(sprite.position).extend(1.);
-        for v in sprite.vertices(Some(matrix), None, &camera, Vec3::ZERO) {
+        for v in sprite.vertices(Some(&view), None, &camera, Vec3::ZERO) {
             assert_eq!(v.clip[2..], [center.z, center.w]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_sprite_seen_aslant_in_a_mirror_lies_between_its_neighbours() -> Result<()> {
+        let camera = CameraView::look_at([1.5, 0., 2.], [0.; 3], 1., [0.1, 50.])?;
+        let glass = super::super::MirrorGlass {
+            center: Vec3::ZERO,
+            normal: Vec3::Z,
+            radius: 2.,
+        };
+        let view = super::super::mirror_view(&camera, &[glass], 15.).context("no view")?;
+        let eye = Vec3::from(view.eye());
+        let center = eye + 5. * Vec3::from(view.direction());
+        let facing = ParticleVelocityBasis {
+            axes: ParticleVelocityBasis::camera_axes(&view)?,
+            align: ParticleAlign::Camera,
+            velocity: [0.; 3],
+            stretch: 0.,
+        };
+        let sprite = ParticleSprite {
+            reflected: true,
+            key: (0, 0, 1),
+            batch_id: -1,
+            position: center.to_array(),
+            size: [1.; 2],
+            rotation: 0.,
+            color: [1.; 4],
+            uv: [0., 0., 1., 1.],
+            velocity_basis: None,
+            light: None,
+            blend: ParticleBlend::Alpha,
+            ribbon: None,
+        };
+        let matrix = Mat4::from_cols_array_2d(&view.matrix);
+        let corners = sprite.vertices(None, None, &facing, eye);
+        let drawn = sprite.vertices(Some(&view), None, &facing, eye);
+        for (corner, drawn) in corners.iter().zip(drawn) {
+            let corner = Vec3::from_slice(&corner.clip[..3]);
+            // What the same pixel shows a little before and behind the corner.
+            let [front, back] = [0.98, 1.02].map(|along| {
+                let clip = matrix * (eye + along * (corner - eye)).extend(1.);
+                clip.z / clip.w
+            });
+            let depth = drawn.clip[2] / drawn.clip[3];
+            assert!(front < depth && depth < back, "{front} {depth} {back}");
         }
         Ok(())
     }
