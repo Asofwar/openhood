@@ -600,6 +600,58 @@ fn a_key_high_above_a_long_travel_does_not_jump_to_the_regular_distance() {
     });
 }
 
+/// A click on the map starts a flight down to the place. The player then turns
+/// or zooms before the camera has landed.
+#[test]
+fn a_key_on_the_way_off_the_map_does_not_keep_the_camera_up() {
+    let target = [420., 0., -260.];
+    let frames = |count: usize| (0..count).for_each(|_| frame(1. / 30.));
+    // The view after a click in the map and a key that is held for 0.4 s.
+    let landed = |click: &dyn Fn(), key: u32| {
+        let mut values = tuned();
+        values[49..53].copy_from_slice(&[3.125, 30., 110., 400.]);
+        values[78] = 50.;
+        camera::load_tuning(0, Some(Some(values)), 1);
+        camera::set_position_and_target([0., 15., 26.], [0.; 3]);
+        enable(1.);
+        tick();
+        assert!((camera::zoom() - 400.).abs() < 0.1, "{}", camera::zoom());
+        click();
+        assert!(!reader(|r| r.camera_map));
+        frames(9);
+        camera::motion::set(key, 1);
+        frames(12);
+        camera::motion::set(key, 0);
+        frames(75);
+        game()
+    };
+    let place = || {
+        camera::travel::request(None, target, 1., true);
+        lerp(30., -30., -100., 1.);
+    };
+    // The button for the map leaves it without a travel.
+    let button = || disable(30., -30., 1.);
+    mounted(|| {
+        let clicks: [&dyn Fn(); 2] = [&place, &button];
+        for (i, click) in clicks.into_iter().enumerate() {
+            let plain = landed(click, 0);
+            let distance = transition::separation(plain.eye, plain.target);
+            assert!((distance - 30.).abs() < 0.1, "{i}: {distance}");
+            for key in [YAW_RIGHT, ZOOM_IN, ZOOM_OUT] {
+                let view = landed(click, key);
+                assert_near(view.target, plain.target, 1e-2);
+                assert_near(view.eye, plain.eye, 1e-2);
+            }
+        }
+        // After the landing the keys work again.
+        camera::motion::set(YAW_RIGHT, 1);
+        let before = game().eye;
+        frames(3);
+        camera::motion::set(YAW_RIGHT, 0);
+        assert!(transition::separation(game().eye, before) > 1.);
+    });
+}
+
 #[test]
 fn a_key_during_a_travel_goes_on_from_the_view_the_player_sees() {
     mounted(|| {
