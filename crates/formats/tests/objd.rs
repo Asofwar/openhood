@@ -321,7 +321,7 @@ fn preserves_directed_wall_cutout_rows_in_catalog_order() {
         for value in [x, -0.5, -x, -0.5] {
             records.extend(value.to_le_bytes());
         }
-        records.extend(u32::from(x > 0.).to_le_bytes()); // Mode.
+        records.extend(u32::from(x > 0.).to_le_bytes()); // Storey.
         records.extend(u32::from(x < 0.).to_le_bytes()); // Mask key index.
     }
     body.splice(count + 1..count + 1, records);
@@ -333,7 +333,7 @@ fn preserves_directed_wall_cutout_rows_in_catalog_order() {
     let bytes = keyed_resource(version, body, &[OBJK, mask]);
     let cutouts = objd::wall_cutouts(&bytes).unwrap();
     assert_eq!(objd::parse(&bytes).unwrap().wall_cutouts, cutouts);
-    assert_eq!([cutouts[0].mode, cutouts[1].mode], [0, 1]);
+    assert_eq!([cutouts[0].storey, cutouts[1].storey], [0, 1]);
     assert_eq!(cutouts[0].mask, Some(mask));
     assert_eq!(cutouts[1].mask, Some(OBJK));
     assert_eq!(cutouts[0].start, [-0.5, -0.5]);

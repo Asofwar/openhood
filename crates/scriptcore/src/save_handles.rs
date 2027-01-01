@@ -2182,9 +2182,9 @@ fn wall_side([x0, z0]: [i32; 2], [x1, z1]: [i32; 2]) -> ([i32; 2], usize) {
 
 /// Samples the ordered room pairs separated by the door's directed wall cutouts.
 ///
-/// A pair with another mode than 0 is passed over; the tall stable doors have
-/// such pairs behind the ordinary ones. The original still counts them in the
-/// length of its array, and what it holds there was never written.
+/// A pair of another storey than the door's own is passed over; the tall stable
+/// doors have such pairs behind the ordinary ones. The original still counts them
+/// in the length of its array, and what it holds there was never written.
 pub(super) fn door_rooms_on_lot(
     package: &oh_dbpf::Package,
     lot_id: u64,
@@ -2235,7 +2235,7 @@ pub(super) fn door_rooms_on_lot(
     };
     let mut pairs = Vec::with_capacity(cutouts.len().div_ceil(2) * 2);
     for (index, cutout) in cutouts.iter().step_by(2).enumerate() {
-        if cutout.mode != 0 {
+        if cutout.storey != 0 {
             continue;
         }
         let [start, end] =
@@ -3913,15 +3913,15 @@ mod tests {
     }
 
     #[test]
-    fn a_door_passes_over_the_cutouts_of_another_mode() {
-        let cutout = |start: f32, end: f32, mode| oh_formats::objd::DirectedWallCutout {
+    fn a_door_passes_over_the_cutouts_of_another_storey() {
+        let cutout = |start: f32, end: f32, storey| oh_formats::objd::DirectedWallCutout {
             start: [start, -0.5],
             end: [end, -0.5],
-            mode,
+            storey,
             mask_key_index: 0,
             mask: None,
         };
-        let pair = |start, end, mode| [cutout(start, end, mode), cutout(end, start, mode)];
+        let pair = |start, end, storey| [cutout(start, end, storey), cutout(end, start, storey)];
         let pose = DoorRoomPose {
             xz: [0.5, 0.5],
             level: 0,

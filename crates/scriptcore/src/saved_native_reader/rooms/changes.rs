@@ -225,23 +225,22 @@ impl Placement {
         let octant = self.octant();
         let mut rows = Vec::new();
         for (index, cut) in cuts.iter().enumerate() {
-            let Some(mask) = cut.mask.filter(|_| cut.mode == 0) else {
-                continue;
-            };
+            let Some(mask) = cut.mask else { continue };
             if cuts[..index].iter().any(|prev| {
                 prev.mask == cut.mask
-                    && prev.mode == cut.mode
+                    && prev.storey == cut.storey
                     && prev.start == cut.end
                     && prev.end == cut.start
             }) {
                 continue;
             }
             let line = objd::wall_cut_line(cuts, product.passage_width, index, self.xz, octant);
-            if let Some([a, b]) = line {
+            let level = self.level.checked_add(cut.storey);
+            if let Some(([a, b], level)) = line.zip(level) {
                 rows.push(
                     Opening {
                         owner: self.owner,
-                        level: self.level,
+                        level,
                         kind,
                         a,
                         b,
@@ -433,5 +432,27 @@ mod tests {
             change.snapshot(current).unwrap().openings[1].kind,
             Opening::CLEAR_FLOOR
         );
+    }
+
+    #[test]
+    fn the_upper_rows_of_a_stable_door_cut_the_wall_above_it() {
+        let mask = super::super::build::key(55, 9, 7);
+        let row = |x: f32, storey| objd::DirectedWallCutout {
+            start: [x, -0.5],
+            end: [-x, -0.5],
+            storey,
+            mask_key_index: 1,
+            mask: Some(mask),
+        };
+        let door = objd::Object {
+            wall_cutouts: vec![row(-0.5, 0), row(0.5, 0), row(-0.5, 1), row(0.5, 1)],
+            passage_width: 1,
+            ..objd::Object::default()
+        };
+        let mut stands = Placement::at([5.5, 7.5], 0.);
+        stands.level = -1;
+        let rows = stands.wall(&door);
+        assert_eq!(rows.iter().map(|r| r.level).collect::<Vec<_>>(), [-1, 0]);
+        assert!(rows.iter().all(|r| (r.a, r.b) == ([5., 7.], [6., 7.])));
     }
 }
