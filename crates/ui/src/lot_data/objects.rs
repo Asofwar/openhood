@@ -1025,7 +1025,7 @@ impl LotObjects {
                 let center = placement.transform.transform_point(mesh.center);
                 let lit = mesh.takes_lamps && source.outdoors(placement.level, center);
                 placement.lamps = match lit {
-                    true => outdoor_lamps(&outdoors.lights, center, false),
+                    true => outdoor_lamps(outdoors.near(center), center, false),
                     false => Vec::new(),
                 };
                 placement.light_generation = Some(outdoors.change);
@@ -2974,6 +2974,7 @@ mod tests {
         let mut outdoors = OutdoorLights {
             lights: vec![bulb],
             change: 1,
+            ..Default::default()
         };
         let mut lamps = |frame: &mut ObjectFrame, objects: &mut LotObjects, change, on| {
             outdoors.change = change;
