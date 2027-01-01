@@ -162,6 +162,8 @@ pub(crate) fn set_resolution(width: u32, height: u32, refresh: u32, fullscreen: 
         return;
     }
     #[cfg(native_stubs)]
+    crate::device_config::choose_mode(width, height, refresh, fullscreen);
+    #[cfg(native_stubs)]
     let shown = crate::device_config::current_mode();
     #[cfg(not(native_stubs))]
     let shown = None;
