@@ -4,6 +4,7 @@ use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use wgpu::{util::DeviceExt, *};
 
+mod block;
 mod eyes;
 mod fabric;
 mod hsv;
@@ -107,13 +108,10 @@ fn color_levels([width, _]: [u32; 2]) -> u32 {
     width.max(1).ilog2().saturating_sub(4).max(1)
 }
 
-/// The bytes of a composed color map with its smaller levels.
-pub fn color_map_bytes(size: [u32; 2]) -> usize {
-    let sizes = std::iter::successors(Some(size), |&size| Some(halved(size)));
-    sizes
-        .take(color_levels(size) as usize)
-        .map(|[width, height]| width as usize * height as usize * 4)
-        .sum()
+/// The bytes of a composed color map with its smaller levels. `packed` tells
+/// whether the device reads BC3, see [`ComposedMaterial::is_packed`].
+pub fn color_map_bytes(size: [u32; 2], packed: bool) -> usize {
+    block::bytes(size, block::format(size, packed))
 }
 
 pub(crate) struct Composition<'a> {
@@ -139,6 +137,11 @@ impl ComposedMaterial {
         self.output.texture()
     }
 
+    /// Whether this map is kept in BC3.
+    pub fn is_packed(&self) -> bool {
+        self.texture().format().is_compressed()
+    }
+
     /// The coverage of what lies over the skin in red, if this map has skin.
     pub fn garment(&self) -> Option<&Texture> {
         self.garment.as_deref().map(|garment| &garment.texture)
@@ -160,6 +163,7 @@ pub struct Compositor {
     skin: RenderPipeline,
     garment: RenderPipeline,
     reduce_garment: RenderPipeline,
+    packer: Option<block::Packer>,
     budget: usize,
     resident: Arc<Mutex<usize>>,
 }
@@ -216,8 +220,17 @@ impl Compositor {
                 TextureFormat::R8Unorm,
                 None,
             ),
+            packer: block::Packer::new(device),
             budget: budget_bytes,
             resident: Arc::new(Mutex::new(0)),
+        }
+    }
+
+    /// The same, but it keeps color maps as they are drawn, to compare with.
+    pub fn unpacked(device: &Device, budget_bytes: usize) -> Self {
+        Self {
+            packer: None,
+            ..Self::new(device, budget_bytes)
         }
     }
 
@@ -302,12 +315,18 @@ impl Compositor {
         let pixels = (recipe.size[0] as usize)
             .checked_mul(recipe.size[1] as usize)
             .context("texture area overflow")?;
-        let output_bytes = if recipe.reduced {
-            color_map_bytes(recipe.size)
+        let (drawn_bytes, packer) = if recipe.reduced {
+            let format = block::format(recipe.size, self.packer.is_some());
+            let packer = self.packer.as_ref().filter(|_| format.is_compressed());
+            (
+                color_map_bytes(recipe.size, false),
+                packer.zip(Some(format)),
+            )
         } else {
-            pixels
+            let bytes = pixels
                 .checked_mul(4)
-                .context("output texture size overflow")?
+                .context("output texture size overflow")?;
+            (bytes, None)
         };
         let mut temporary_bytes = pixels
             .checked_mul(8)
@@ -330,6 +349,15 @@ impl Compositor {
             }
             sources.push((data, layer.mask, layer.opacity));
         }
+        let output_bytes = match packer {
+            Some((_, format)) => {
+                let bytes = block::bytes(recipe.size, format);
+                // The map as it is drawn, and its blocks on their way.
+                temporary_bytes = checked_add(temporary_bytes, drawn_bytes + 2 * bytes)?;
+                bytes
+            }
+            None => drawn_bytes,
+        };
         let temporary = self.reserve(temporary_bytes)?;
         let allocation = Arc::new(self.reserve(output_bytes)?);
         let half = halved(recipe.size);
@@ -357,7 +385,7 @@ impl Compositor {
         } else {
             1
         };
-        let output = image_with_mips(
+        let drawn = image_with_mips(
             device,
             recipe.size,
             format,
@@ -388,7 +416,7 @@ impl Compositor {
             })
             .collect::<Vec<_>>();
         let middle_view = intermediate.create_view(&Default::default());
-        let output_view = level_view(&output, 0);
+        let output_view = level_view(&drawn, 0);
         let resolve = device.create_bind_group(&BindGroupDescriptor {
             label: Some("Character material resolve binding"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -402,7 +430,15 @@ impl Compositor {
             &[(base, first), (&self.layer, layers)],
         );
         draw(&mut encoder, &output_view, &[(pipeline, &[resolve])]);
-        self.draw_levels(device, &mut encoder, &output);
+        self.draw_levels(device, &mut encoder, &drawn);
+        let output = match packer {
+            Some((packer, format)) => {
+                let packed = block::map(device, recipe.size, format);
+                packer.pack(device, &mut encoder, &drawn, &packed);
+                packed
+            }
+            None => drawn,
+        };
         let garment = garment_allocation.map(|allocation| {
             let source = &middle_view;
             draw_garment(
@@ -443,7 +479,8 @@ impl Compositor {
         );
         let input = source.texture();
         let size = halved([input.width(), input.height()]);
-        let allocation = Arc::new(self.reserve(color_map_bytes(size))?);
+        let format = block::format(size, source.is_packed());
+        let allocation = Arc::new(self.reserve(block::bytes(size, format))?);
         let garment = match &source.garment {
             Some(garment) => {
                 let size = halved([garment.texture.width(), garment.texture.height()]);
@@ -451,19 +488,26 @@ impl Compositor {
             }
             None => None,
         };
-        let texture = image_with_mips(
-            device,
-            size,
-            TextureFormat::Rgba8UnormSrgb,
-            TextureUsages::RENDER_ATTACHMENT
-                | TextureUsages::TEXTURE_BINDING
-                | TextureUsages::COPY_SRC,
-            color_levels(size),
-        );
         let mut encoder = device.create_command_encoder(&Default::default());
-        let views = [level_view(input, 0), level_view(&texture, 0)];
-        self.draw_reduced(device, &mut encoder, &views);
-        self.draw_levels(device, &mut encoder, &texture);
+        let texture = if format.is_compressed() {
+            let texture = block::map(device, size, format);
+            block::copy_smaller(&mut encoder, input, &texture);
+            texture
+        } else {
+            let texture = image_with_mips(
+                device,
+                size,
+                format,
+                TextureUsages::RENDER_ATTACHMENT
+                    | TextureUsages::TEXTURE_BINDING
+                    | TextureUsages::COPY_SRC,
+                color_levels(size),
+            );
+            let views = [level_view(input, 0), level_view(&texture, 0)];
+            self.draw_reduced(device, &mut encoder, &views);
+            self.draw_levels(device, &mut encoder, &texture);
+            texture
+        };
         let garment = garment.map(|(source, size, allocation)| {
             let view = source.texture.create_view(&Default::default());
             let pipeline = &self.reduce_garment;
