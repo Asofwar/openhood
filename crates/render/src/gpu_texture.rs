@@ -11,7 +11,7 @@ pub(crate) fn image(
     image_with_mips(device, size, format, usage, 1)
 }
 
-fn image_with_mips(
+pub(crate) fn image_with_mips(
     device: &Device,
     size: [u32; 2],
     format: TextureFormat,

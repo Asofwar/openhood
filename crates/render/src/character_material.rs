@@ -18,7 +18,7 @@ pub use skin::{enlarge_plain_skin, prepare_skin_tone};
 pub use tattoo::{apply_tattoo, TattooLayer};
 
 use crate::{
-    gpu_texture::{image, upload_levels},
+    gpu_texture::{image, image_with_mips, upload_levels},
     preview::{PixelLayout, PreparedTexture},
 };
 
@@ -101,12 +101,29 @@ impl ComposedTexture {
     }
 }
 
+/// How many levels a composed color map of this size has. The original halves
+/// its maps down to a width of 32 texels.
+fn color_levels([width, _]: [u32; 2]) -> u32 {
+    width.max(1).ilog2().saturating_sub(4).max(1)
+}
+
+/// The bytes of a composed color map with its smaller levels.
+pub fn color_map_bytes(size: [u32; 2]) -> usize {
+    let sizes = std::iter::successors(Some(size), |&size| Some(halved(size)));
+    sizes
+        .take(color_levels(size) as usize)
+        .map(|[width, height]| width as usize * height as usize * 4)
+        .sum()
+}
+
 pub(crate) struct Composition<'a> {
     pub size: [u32; 2],
     pub map: Map,
     pub base: &'a PreparedTexture,
     pub layers: &'a [Layer<'a>],
     pub vertex_masks: bool,
+    /// Whether the output gets the smaller levels of a map of a character.
+    pub reduced: bool,
     /// The base is opaque skin, whose layers are wanted apart from it too.
     pub skin: bool,
 }
@@ -252,6 +269,7 @@ impl Compositor {
                 base: recipe.base,
                 layers: recipe.layers,
                 vertex_masks: false,
+                reduced: recipe.slot.map == Map::Color,
                 skin,
             },
         )?;
@@ -284,9 +302,13 @@ impl Compositor {
         let pixels = (recipe.size[0] as usize)
             .checked_mul(recipe.size[1] as usize)
             .context("texture area overflow")?;
-        let output_bytes = pixels
-            .checked_mul(4)
-            .context("output texture size overflow")?;
+        let output_bytes = if recipe.reduced {
+            color_map_bytes(recipe.size)
+        } else {
+            pixels
+                .checked_mul(4)
+                .context("output texture size overflow")?
+        };
         let mut temporary_bytes = pixels
             .checked_mul(8)
             .context("intermediate texture size overflow")?;
@@ -330,13 +352,19 @@ impl Compositor {
         } else {
             (TextureFormat::Rgba8Unorm, &self.data)
         };
-        let output = image(
+        let levels = if recipe.reduced {
+            color_levels(recipe.size)
+        } else {
+            1
+        };
+        let output = image_with_mips(
             device,
             recipe.size,
             format,
             TextureUsages::RENDER_ATTACHMENT
                 | TextureUsages::TEXTURE_BINDING
                 | TextureUsages::COPY_SRC,
+            levels,
         );
         let base = if recipe.skin {
             &self.bare_skin
@@ -360,7 +388,7 @@ impl Compositor {
             })
             .collect::<Vec<_>>();
         let middle_view = intermediate.create_view(&Default::default());
-        let output_view = output.create_view(&Default::default());
+        let output_view = level_view(&output, 0);
         let resolve = device.create_bind_group(&BindGroupDescriptor {
             label: Some("Character material resolve binding"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -374,6 +402,7 @@ impl Compositor {
             &[(base, first), (&self.layer, layers)],
         );
         draw(&mut encoder, &output_view, &[(pipeline, &[resolve])]);
+        self.draw_levels(device, &mut encoder, &output);
         let garment = garment_allocation.map(|allocation| {
             let source = &middle_view;
             draw_garment(
@@ -414,11 +443,7 @@ impl Compositor {
         );
         let input = source.texture();
         let size = halved([input.width(), input.height()]);
-        let bytes = (size[0] as usize)
-            .checked_mul(size[1] as usize)
-            .and_then(|n| n.checked_mul(4))
-            .context("reduced texture size overflow")?;
-        let allocation = Arc::new(self.reserve(bytes)?);
+        let allocation = Arc::new(self.reserve(color_map_bytes(size))?);
         let garment = match &source.garment {
             Some(garment) => {
                 let size = halved([garment.texture.width(), garment.texture.height()]);
@@ -426,26 +451,19 @@ impl Compositor {
             }
             None => None,
         };
-        let texture = image(
+        let texture = image_with_mips(
             device,
             size,
             TextureFormat::Rgba8UnormSrgb,
             TextureUsages::RENDER_ATTACHMENT
                 | TextureUsages::TEXTURE_BINDING
                 | TextureUsages::COPY_SRC,
+            color_levels(size),
         );
-        let view = input.create_view(&Default::default());
-        let binding = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("Reduce character color"),
-            layout: &self.reduce.get_bind_group_layout(0),
-            entries: &[texture_binding(0, &view)],
-        });
         let mut encoder = device.create_command_encoder(&Default::default());
-        draw(
-            &mut encoder,
-            &texture.create_view(&Default::default()),
-            &[(&self.reduce, &[binding])],
-        );
+        let views = [level_view(input, 0), level_view(&texture, 0)];
+        self.draw_reduced(device, &mut encoder, &views);
+        self.draw_levels(device, &mut encoder, &texture);
         let garment = garment.map(|(source, size, allocation)| {
             let view = source.texture.create_view(&Default::default());
             let pipeline = &self.reduce_garment;
@@ -481,6 +499,28 @@ impl Compositor {
         })
     }
 
+    /// Fills the smaller levels of a color map, each from the one before.
+    fn draw_levels(&self, device: &Device, encoder: &mut CommandEncoder, map: &Texture) {
+        for level in 1..map.mip_level_count() {
+            let views = [level - 1, level].map(|level| level_view(map, level));
+            self.draw_reduced(device, encoder, &views);
+        }
+    }
+
+    fn draw_reduced(
+        &self,
+        device: &Device,
+        encoder: &mut CommandEncoder,
+        [source, target]: &[TextureView; 2],
+    ) {
+        let binding = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Reduce character color"),
+            layout: &self.reduce.get_bind_group_layout(0),
+            entries: &[texture_binding(0, source)],
+        });
+        draw(encoder, target, &[(&self.reduce, &[binding])]);
+    }
+
     fn reserve_garment(&self, [width, height]: [u32; 2]) -> Result<Arc<Allocation>> {
         Ok(Arc::new(self.reserve(width as usize * height as usize)?))
     }
@@ -512,6 +552,14 @@ impl Drop for Allocation {
 /// The size of the next smaller map, and of the garment over a map of skin.
 fn halved(size: [u32; 2]) -> [u32; 2] {
     size.map(|edge| (edge / 2).max(1))
+}
+
+fn level_view(texture: &Texture, level: u32) -> TextureView {
+    texture.create_view(&TextureViewDescriptor {
+        base_mip_level: level,
+        mip_level_count: Some(1),
+        ..Default::default()
+    })
 }
 
 fn draw_garment(
