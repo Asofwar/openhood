@@ -91,10 +91,37 @@ pub extern "system" fn oh_saved_visit_lot_lights_v1(
     sink: Option<LotLightSinkV1>,
     context: *mut c_void,
 ) -> i32 {
-    let Some(sink) = sink else {
-        return -1;
-    };
-    let Some(lights) = crate::saved_native_reader::scene_entry::lights(lot) else {
+    visit_lights(
+        crate::saved_native_reader::scene_entry::lights(lot),
+        sink,
+        context,
+    )
+}
+
+/// Every call is a complete snapshot of the lamps that stand outdoors on the
+/// other lots round `lot`, in an order that stays.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_saved_visit_near_lights_v1(
+    lot: u64,
+    sink: Option<LotLightSinkV1>,
+    context: *mut c_void,
+) -> i32 {
+    visit_lights(
+        crate::saved_native_reader::scene_entry::near_lights(lot),
+        sink,
+        context,
+    )
+}
+
+#[cfg(native_stubs)]
+fn visit_lights(
+    lights: Option<Vec<LotLightV1>>,
+    sink: Option<LotLightSinkV1>,
+    context: *mut c_void,
+) -> i32 {
+    let (Some(lights), Some(sink)) = (lights, sink) else {
         return -1;
     };
     let Ok(count) = i32::try_from(lights.len()) else {

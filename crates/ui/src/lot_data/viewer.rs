@@ -2616,8 +2616,8 @@ impl OpenLot {
         })
     }
 
-    /// Lights what stands outdoors with the lamps outside every lot, all of them
-    /// in each call. Returns how many lights they have after a change.
+    /// Lights what stands outdoors with the lamps outside every lot and those
+    /// outdoors on other lots, all of them in each call. Returns how many lights they have after a change.
     pub fn set_town_lights(&mut self, lights: &[LiveLight]) -> Option<usize> {
         let (lamps, vfs) = (self.lamps.as_mut()?, self.assets.vfs());
         lamps.show_town(lights, |key| {

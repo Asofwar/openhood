@@ -1007,7 +1007,7 @@ pub(crate) fn lot_kind(lot: u64, query: LotKindQuery) -> u32 {
 
 /// The frame of a known lot; `None` for an unknown lot, `Some(None)` when its
 /// descriptor cannot be read.
-fn known_lot_frame(lot: u64) -> Option<Option<(NativeGroupFrame, [u32; 2])>> {
+pub(super) fn known_lot_frame(lot: u64) -> Option<Option<(NativeGroupFrame, [u32; 2])>> {
     known_lot_value(lot, crate::save_handles::lot_frame)
 }
 

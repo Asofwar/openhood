@@ -8,7 +8,7 @@ use std::{
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::lot::rooms::{classification_key, ExteriorRooms};
-use oh_world::native_objects::{appearance::TRANSPARENT, NativeTransform};
+use oh_world::native_objects::{appearance::TRANSPARENT, NativeGroupFrame, NativeTransform};
 
 use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READERS};
 use crate::model_frame::{CreatedModelV1, CreatedModelV4, LotLightV1, SlotModelV1};
@@ -430,64 +430,69 @@ pub(crate) fn lights(lot: u64) -> Option<Vec<LotLightV1>> {
         (!saved.contains(brought)).then_some(*brought)
     });
     let rows = saved.iter().copied().chain(brought).chain(created);
-    let rows = rows.filter_map(|(guid, lite)| {
-        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-        let dynamic = reader.dynamic.get(&guid);
-        if reader.tool_history.removed.contains(&guid) || dynamic.is_some_and(|d| !d.published) {
+    Some(
+        rows.filter_map(|row| light_row(reader, held, lot, row))
+            .collect(),
+    )
+}
+
+/// The light of an object while it is in the scene of `lot`.
+fn light_row(
+    reader: &Reader,
+    held: Option<(u64, u64, NativeTransform)>,
+    lot: u64,
+    (guid, lite): (u64, Tgi),
+) -> Option<LotLightV1> {
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    let dynamic = reader.dynamic.get(&guid);
+    if reader.tool_history.removed.contains(&guid) || dynamic.is_some_and(|d| !d.published) {
+        return None;
+    }
+    let held = held.filter(|(_, id, _)| *id == guid && !reader.hand.hides(guid));
+    let (level, world) = if let Some((owner, _, pose)) = held {
+        if owner != lot {
             return None;
         }
-        let held = held.filter(|(_, id, _)| *id == guid && !reader.hand.hides(guid));
-        let (level, world) = if let Some((owner, _, pose)) = held {
-            if owner != lot {
-                return None;
-            }
-            (preview_floor(reader, guid, lot, &pose).0, axes(&pose))
-        } else {
-            let saved = || (object.group, object.location.map_or(0, |at| at.level));
-            let (on, level) = match location(reader, guid) {
-                Some(at) => (at.lot, at.level),
-                None if dynamic.is_none() => saved(),
-                None => return None,
-            };
-            // Without a model, leaving the manager is what takes it off the scene.
-            let there = match reader.world.model_draw_state(guid) {
-                Some(node) => node.in_default_scene,
-                None => !reader.unmanaged.contains_key(&guid),
-            };
-            if on != lot || !there {
-                return None;
-            }
-            // The light hears of a new place from the Transform alone, never from
-            // a step of the animation. Otherwise the things a Sim holds would
-            // keep the room from its rest.
-            let pose = reader.world.transform_pose(guid)?;
-            (
-                level,
-                [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
-            )
+        (preview_floor(reader, guid, lot, &pose).0, axes(&pose))
+    } else {
+        let saved = || (object.group, object.location.map_or(0, |at| at.level));
+        let (on, level) = match location(reader, guid) {
+            Some(at) => (at.lot, at.level),
+            None if dynamic.is_none() => saved(),
+            None => return None,
         };
-        Some(LotLightV1 {
-            guid,
-            lite_instance: lite.instance,
-            lite_type: lite.type_id,
-            lite_group: lite.group,
+        // Without a model, leaving the manager is what takes it off the scene.
+        let there = match reader.world.model_draw_state(guid) {
+            Some(node) => node.in_default_scene,
+            None => !reader.unmanaged.contains_key(&guid),
+        };
+        if on != lot || !there {
+            return None;
+        }
+        // The light hears of a new place from the Transform alone, never from
+        // a step of the animation. Otherwise the things a Sim holds would
+        // keep the room from its rest.
+        let pose = reader.world.transform_pose(guid)?;
+        (
             level,
-            visible: u32::from(!reader.world.object_hidden(guid)),
-            world,
-            dimmer: object.lighting_dimmer?,
-            color: reader.world.light_color(guid)?,
-        })
-    });
-    let finite = |row: &LotLightV1| {
-        let mut values = row
-            .world
-            .iter()
-            .flatten()
-            .chain(&row.color)
-            .chain([&row.dimmer]);
-        values.all(|value| value.is_finite())
+            [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
+        )
     };
-    Some(rows.filter(finite).collect())
+    let row = LotLightV1 {
+        guid,
+        lite_instance: lite.instance,
+        lite_type: lite.type_id,
+        lite_group: lite.group,
+        level,
+        visible: u32::from(!reader.world.object_hidden(guid)),
+        world,
+        dimmer: object.lighting_dimmer?,
+        color: reader.world.light_color(guid)?,
+    };
+    let mut values = (row.world.iter().flatten())
+        .chain(&row.color)
+        .chain([&row.dimmer]);
+    values.all(|value| value.is_finite()).then_some(row)
 }
 
 /// The town has thousands of lights and this is asked in every frame, so the
@@ -516,6 +521,95 @@ fn keep_lot_lites(reader: &mut Reader, lot: u64) {
     let lites = there.filter(|(_, lite)| lot != 0 || shines(reader, *lite));
     let lites = lites.copied().collect();
     reader.lot_lites.1.insert(lot, lites);
+}
+
+/// The lamps of other lots that stand near a lot.
+pub(super) struct NearLites {
+    lot: u64,
+    /// Where the lot is and its size, when that can be read.
+    frame: Option<(NativeGroupFrame, [u32; 2])>,
+    /// The revision of the locations and the count of created objects.
+    seen: Option<(u64, usize)>,
+    lites: Vec<(u64, Tgi)>,
+}
+
+/// Metres round a lot in which the lamps of other lots are listed. An object
+/// takes lamps from its cell of 32 m and the eight round it, so nothing on the
+/// lot takes one from farther away. The original has no such limit.
+const NEAR: f32 = 64.;
+
+/// The lamps that stand outdoors on the other lots round `lot`, as they are
+/// now. They light what stands outdoors: the original does not ask whose lot
+/// a lamp is on. A lamp whose room is not known is left out.
+pub(crate) fn near_lights(lot: u64) -> Option<Vec<LotLightV1>> {
+    let held = crate::user_tools::input::preview_target();
+    let known = |reader: &Reader| {
+        reader
+            .near_lites
+            .as_ref()
+            .is_some_and(|near| near.lot == lot)
+    };
+    let kept = READERS.lock().ok()?.active.as_ref().is_some_and(known);
+    // It reads the package of the world, so it is asked once for a lot.
+    let frame = (!kept).then(|| super::component_queries::known_lot_frame(lot).flatten());
+    let mut readers = READERS.lock().ok()?;
+    let Some(reader) = &mut readers.active else {
+        return Some(Vec::new());
+    };
+    if let Some(frame) = frame {
+        reader.near_lites = Some(NearLites {
+            lot,
+            frame,
+            seen: None,
+            lites: Vec::new(),
+        });
+    }
+    keep_near_lites(reader);
+    let reader = &*reader;
+    let near = reader.near_lites.iter().flat_map(|near| &near.lites);
+    let rows = near.filter_map(|&(guid, lite)| {
+        let on = location(reader, guid)?.lot;
+        light_row(reader, held, on, (guid, lite))
+    });
+    Some(rows.collect())
+}
+
+/// Looks for the lamps near the lot again only after an object changed its
+/// place, came or went.
+fn keep_near_lites(reader: &mut Reader) {
+    let seen = Some((reader.locations.revision(), reader.dynamic.len()));
+    let Some(near) = reader.near_lites.as_ref().filter(|near| near.seen != seen) else {
+        return;
+    };
+    let Some((frame, size)) = near.frame else {
+        return;
+    };
+    let lot = near.lot;
+    let other = |guid| {
+        let at = location(reader, guid);
+        at.is_some_and(|at| at.lot != 0 && at.lot != lot && at.room == Some(0))
+    };
+    let created = reader.dynamic.iter();
+    let created = created.filter_map(|(&guid, object)| Some((guid, object.lite?)));
+    let saved = reader.lites.iter().copied();
+    let (sin, cos) = frame.heading.sin_cos();
+    let close = |guid| {
+        let [x, _, z] = reader.world.world_pose(guid)?.position;
+        let [x, z] = [x - frame.origin[0], z - frame.origin[2]];
+        let place = [cos * x - sin * z, sin * x + cos * z];
+        let inside = |(at, side): (f32, u32)| (-NEAR..=side as f32 + NEAR).contains(&at);
+        Some(place.into_iter().zip(size).all(inside))
+    };
+    let mut lites: Vec<_> = (saved.chain(created))
+        .filter(|&(guid, lite)| other(guid) && close(guid) == Some(true) && shines(reader, lite))
+        .filter_map(|(guid, lite)| Some((reader.world.handle_for_guid(guid)?, guid, lite)))
+        .collect();
+    lites.sort_unstable();
+    let lites = lites.into_iter().map(|(_, guid, lite)| (guid, lite));
+    let lites = lites.collect();
+    if let Some(near) = &mut reader.near_lites {
+        (near.seen, near.lites) = (seen, lites);
+    }
 }
 
 /// Most objects of a town only have occluders. What cannot be read stays listed.
