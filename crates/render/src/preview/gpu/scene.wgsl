@@ -683,6 +683,8 @@ fn shaded_baked_terrain_fog(input: VertexOutput, @builtin(front_facing) front: b
 @group(3) @binding(1) var terrain_color_sampler: sampler;
 @group(3) @binding(2) var terrain_masks: texture_2d_array<f32>;
 @group(3) @binding(3) var terrain_mask_sampler: sampler;
+// The mask scale, the number of local layers, and the far tile mode.
+// A negative scale marks the land beyond the lots.
 @group(3) @binding(4) var<uniform> terrain_params: vec4<f32>;
 
 struct WorldPaintChunk {
@@ -756,6 +758,18 @@ fn far_terrain_lighting(world_normal: vec3<f32>, visibility: f32) -> vec3<f32> {
     return exterior_lighting(lot_normal, world_normal, visibility);
 }
 
+// The light along the normal map of a chunk, or zeros without a map.
+fn mapped_terrain_lighting(
+    normal_layer: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, visibility: f32,
+    glow: vec3<f32>,
+) -> vec4<f32> {
+    if normal_layer == 0xffffffffu { return vec4(0.0); }
+    let encoded = textureSampleGrad(
+        world_far_normals, world_composite_sampler, uv, normal_layer, dx, dy,
+    );
+    return vec4(far_terrain_lighting(far_terrain_normal(encoded), visibility) + glow, 1.0);
+}
+
 fn sample_far_world(
     input: VertexOutput, index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>,
     use_far_light: bool, ordinary_visibility: f32, use_far_normals: bool,
@@ -783,14 +797,11 @@ fn sample_far_world(
             world_paint_colors, world_composite_sampler, uv, world_paint.chunks[index].colors[0].x, dx, dy,
         ).rgb;
     }
-    let normal_layer = world_paint.normal_layers[index];
     var mapped_lighting = vec4(0.0);
-    if use_far_normals && normal_layer != 0xffffffffu {
-        let encoded = textureSampleGrad(
-            world_far_normals, world_composite_sampler, uv, normal_layer, dx, dy,
+    if use_far_normals {
+        mapped_lighting = mapped_terrain_lighting(
+            world_paint.normal_layers[index], uv, dx, dy, world_visibility, glow,
         );
-        let lighting = far_terrain_lighting(far_terrain_normal(encoded), world_visibility);
-        mapped_lighting = vec4(lighting + glow, 1.0);
     }
     return WorldPaintSample(
         color, ordinary_visibility - world_visibility, mapped_lighting, true, glow,
@@ -855,7 +866,17 @@ fn sample_world_paint(
                     composite_dx, composite_dy,
                 ).rgb);
             }
-            return WorldPaintSample(color * world_paint.shape.z, 0.0, vec4(0.0), false, glow);
+            // The ground of a lot keeps the normals of its vertices.
+            var mapped_lighting = vec4(0.0);
+            if use_far_normals && terrain_params.x < 0.0 {
+                mapped_lighting = mapped_terrain_lighting(
+                    world_paint.normal_layers[index], chunk_uv, composite_dx, composite_dy,
+                    ordinary_visibility, glow,
+                );
+            }
+            return WorldPaintSample(
+                color * world_paint.shape.z, 0.0, mapped_lighting, false, glow,
+            );
         }
     }
     return WorldPaintSample(base, 0.0, vec4(0.0), false, vec3(0.0));
