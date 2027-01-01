@@ -1818,8 +1818,12 @@ impl LotObjects {
                             tree_opacity.insert(placement.id, opacity);
                         }
                     }
-                    far_away = self.tree_fading.far_away(atlas.plant_type, distance);
-                    opacity *= far_away;
+                    // The camera of a picture stands off by the size of the lot. What
+                    // the original leaves out there is unknown, so nothing is.
+                    if !self.for_picture {
+                        far_away = self.tree_fading.far_away(atlas.plant_type, distance);
+                        opacity *= far_away;
+                    }
                 } else if let Some(fade) = model.fade.as_ref().filter(|fade| {
                     assets.fade.is_some()
                         && !self.for_picture
@@ -3214,9 +3218,12 @@ mod tests {
         lot.objects[0].position = [6., 0., 7.];
         let objects = LotObjects::new(&lot, 32.)?;
         let start = Instant::now();
-        let drawn = |quality: u8, metres: f32| -> Result<Option<f32>> {
+        let drawn = |quality: u8, metres: f32, picture: bool| -> Result<Option<f32>> {
             let mut objects = objects.clone();
             objects.set_tree_fading(TreeFading::default().with_quality(Some(quality)));
+            if picture {
+                objects.show_for_picture();
+            }
             loop {
                 let assets = FrameAssets {
                     server: &server,
@@ -3235,11 +3242,14 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
         };
-        assert_eq!(drawn(1, 190.)?, Some(1.));
-        assert!((drawn(1, 210.)?.context("gone too soon")? - 0.5).abs() < 1e-3);
-        assert_eq!(drawn(1, 230.)?, None);
+        assert_eq!(drawn(1, 190., false)?, Some(1.));
+        assert!((drawn(1, 210., false)?.context("gone too soon")? - 0.5).abs() < 1e-3);
+        assert_eq!(drawn(1, 230., false)?, None);
+        for metres in [210., 230.] {
+            assert_eq!(drawn(1, metres, true)?, Some(1.));
+        }
         for quality in 2..=4 {
-            assert_eq!(drawn(quality, 1000.)?, Some(1.));
+            assert_eq!(drawn(quality, 1000., false)?, Some(1.));
         }
         Ok(())
     }
