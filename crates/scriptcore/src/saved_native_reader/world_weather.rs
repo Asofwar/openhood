@@ -35,11 +35,7 @@ impl State {
     }
 
     fn select_lighting(&mut self, mode: u32, index: i32) {
-        let known = matches!(
-            mode,
-            weather::DYSTOPIA | weather::UTOPIA | weather::ORDINARY_WORLD
-        );
-        let profile = known.then(|| self.profiles.get(mode, index).unwrap_or_default());
+        let profile = self.profiles.get(mode, index);
         self.lighting.set(index, profile);
     }
 

@@ -258,14 +258,16 @@ fn a_world_takes_its_own_lighting_profile_when_it_loads() -> Result<()> {
         group: 0,
         instance,
     };
-    let ini = "[Lighting]\nSunlightScale=1.08\nAmbientProbeScale=0.77\n\
-               [Lighting1]\nSunlightScale=1.5\nAmbientProbeScale=0.70\n";
-    let mut writer = oh_dbpf::PackageWriter::new();
-    writer.add(key, ini.as_bytes(), false)?;
-    let world = oh_dbpf::Package::from_bytes(writer.finish()?)?;
+    let world = |ini: &str| -> Result<_> {
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(key, ini.as_bytes(), false)?;
+        Ok(oh_dbpf::Package::from_bytes(writer.finish()?)?)
+    };
+    let main = "[Lighting]\nSunlightScale=1.08\nAmbientProbeScale=0.77\n";
+    let moon = "[Lighting1]\nSunlightScale=1.5\nAmbientProbeScale=0.70\n";
     // A new game has no saved world state.
     weather::reset(crate::lunar_cycle::starting_world_mode(None));
-    load_profiles(mount.handle(), &world, None);
+    load_profiles(mount.handle(), &world(&format!("{main}{moon}"))?, None);
     let settled = || {
         let mut scales = [0.; 2];
         update(|reader| {
@@ -281,5 +283,10 @@ fn a_world_takes_its_own_lighting_profile_when_it_loads() -> Result<()> {
     assert_eq!(settled(), [1.5, 0.70]);
     lighting(0);
     assert_eq!(settled(), [1.08, 0.77]);
+    // A world without a section for the full moon takes the built-in one.
+    load_profiles(mount.handle(), &world(main)?, None);
+    assert_eq!(settled(), [1.08, 0.77]);
+    lighting(1);
+    assert_eq!(settled(), [1.95, 0.30]);
     Ok(())
 }
