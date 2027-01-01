@@ -939,12 +939,23 @@ namespace OpenHood.Compat
             int count = 0;
             try
             {
-                return DispatchPass(through, dispatchLimit, timeoutMillis, hangMillis, enteredLiveState, timer, ref count);
+                int done = DispatchPass(through, dispatchLimit, timeoutMillis, hangMillis, enteredLiveState, timer, ref count);
+                FinalizerGate.Drain(FinalizerFailed);
+                return done;
             }
             finally
             {
                 TaskPassProfile.Shared.Record(kind, through, count, timer.ElapsedMilliseconds);
             }
+        }
+
+        // The original drops an error of a finalizer and goes on. A failure of the bridge ends the next pass.
+        private static void FinalizerFailed(object owner, Exception error)
+        {
+            if (EndsSession(error))
+                ReportFailure(0, error);
+            else
+                ScriptFailures.Record(owner, 0, Now(), error);
         }
 
         // A worker of a load or activation pass may wait long for the world, so

@@ -170,6 +170,7 @@ namespace OpenHood.Compat
                 "WaitForSceneReadiness");
             bool yieldCheckRedirected = RedirectYieldCheck(module);
             bool finalizerQueueGuarded = GuardFinalizerQueue(module);
+            bool finalizersDeferred = DeferFinalizers(module);
             bool enumHashRedirected = EnumSimpleHash.Redirect(module);
             bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
             bool captureRedirected = TaskFrameCapture.Rewrite(module, image, dependencies.Modules);
@@ -177,7 +178,7 @@ namespace OpenHood.Compat
                 && !fieldLookupRedirected && !inheritedLookupRedirected && !fieldListRedirected
                 && !checksumRedirected && !methodHandlesRedirected && !objectCreationRepaired
                 && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected && !roadPlacesRedirected && !soundCallbacksRedirected && !soundModifiersRedirected && !soundArraysRedirected
-                && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !yieldCheckRedirected && !finalizerQueueGuarded && !enumHashRedirected && !continuationRedirected
+                && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !yieldCheckRedirected && !finalizerQueueGuarded && !finalizersDeferred && !enumHashRedirected && !continuationRedirected
                 && !captureRedirected)
                 return image;
 
@@ -222,7 +223,58 @@ namespace OpenHood.Compat
             return true;
         }
 
-        // The original runs finalizers on the thread of the tasks, between two passes. Here they have
+        // Every finalizer of the game starts with "if (FinalizerGate.Defer(this finalizer)) return;". The
+        // delegate holds exactly this method, so a class of a mod below it is not finalized twice. The
+        // check stands before the try of the compiler, otherwise the base would be finalized too early.
+        private static bool DeferFinalizers(ModuleDefinition module)
+        {
+            if (!gameAssemblies.Contains(module.Assembly.Name.Name))
+                return false;
+            var finalizers = module.GetTypes().SelectMany(type => type.Methods).Where(method => method.Name == "Finalize" && method.IsVirtual
+                    && method.HasBody && !method.HasParameters
+                    && !method.Body.Instructions.Any(CallsFinalizerGate)).ToArray();
+            if (finalizers.Length == 0)
+                return false;
+            var create = module.ImportReference(typeof(FinalizerGate.Finalizer).GetConstructors()[0]);
+            var defer = module.ImportReference(typeof(FinalizerGate).GetMethod("Defer"));
+            foreach (var finalizer in finalizers)
+            {
+                var original = finalizer.Body.Instructions[0];
+                var il = finalizer.Body.GetILProcessor();
+                foreach (var instruction in new[]
+                {
+                    il.Create(OpCodes.Ldarg_0),
+                    il.Create(OpCodes.Ldftn, InOwnClass(finalizer)),
+                    il.Create(OpCodes.Newobj, create),
+                    il.Create(OpCodes.Call, defer),
+                    il.Create(OpCodes.Brfalse, original),
+                    il.Create(OpCodes.Ret)
+                })
+                    il.InsertBefore(original, instruction);
+                finalizer.Body.MaxStackSize = Math.Max(finalizer.Body.MaxStackSize, 2);
+            }
+            return true;
+        }
+
+        // Code inside a generic class names its own methods through Class<T>.
+        private static MethodReference InOwnClass(MethodDefinition method)
+        {
+            if (!method.DeclaringType.HasGenericParameters)
+                return method;
+            var type = new GenericInstanceType(method.DeclaringType);
+            foreach (var parameter in method.DeclaringType.GenericParameters)
+                type.GenericArguments.Add(parameter);
+            return new MethodReference(method.Name, method.ReturnType, type) { HasThis = true };
+        }
+
+        private static bool CallsFinalizerGate(Instruction instruction)
+        {
+            var target = instruction.Operand as MethodReference;
+            return target != null && target.Name == "Defer"
+                && target.DeclaringType.FullName == typeof(FinalizerGate).FullName;
+        }
+
+        // The original runs finalizers on the thread of the tasks, between two passes. Mono has for them
         // a thread of their own, so an item could still be added to the list that DisposeAll walks.
         // DisposeAll takes the list away first and then passes the lock once: an Enqueue that saw
         // the old list has ended by then, and a later one sees the new list. The lock is not held

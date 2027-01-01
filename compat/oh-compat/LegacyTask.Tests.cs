@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -312,6 +313,25 @@ internal static class LegacyTaskTests
             && total.Contains("callback animation finished System.Exception 1"), "other failures count: " + total);
     }
 
+    // Finalizers run on the thread of the pass, after its last task.
+    private static void CheckFinalizers()
+    {
+        var late = new Actor { ExecuteType = 4 };
+        var order = new List<string>();
+        late.Step = () =>
+        {
+            order.Add("task");
+            Remove(late.ObjectId.Value);
+        };
+        Add(late, 0);
+        int home = System.Threading.Thread.CurrentThread.ManagedThreadId;
+        FinalizerGate.Defer(() => order.Add(
+            System.Threading.Thread.CurrentThread.ManagedThreadId == home ? "finalizer" : "other thread"));
+        ManagedTaskBridge.AdvanceTo(ManagedTaskBridge.Now());
+        Require(string.Join(" ", order.ToArray()) == "task finalizer", "finalizers after the pass: "
+            + string.Join(" ", order.ToArray()));
+    }
+
     private static void CheckScriptFailures()
     {
         long tick = ManagedTaskBridge.Now();
@@ -567,6 +587,7 @@ internal static class LegacyTaskTests
         Require(timer.Disposals == 1 && retired.Disposals == 1, "a task was disposed twice");
         CheckTickPublication();
         CheckRestarts();
+        CheckFinalizers();
         CheckScriptFailures();
         Console.WriteLine("Managed task passes, removal and clock publication passed.");
         return 0;
