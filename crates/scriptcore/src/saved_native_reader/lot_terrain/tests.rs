@@ -851,6 +851,45 @@ fn level_furniture_and_sims_refuse_an_edit_of_their_tiles() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_point_beside_a_turned_lot_is_brought_to_ground_of_that_lot() -> Result<()> {
+    use crate::route_search::world_lot::{on_lot, LotPoint, LotView};
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for origin in [[0., 5., 0.], [1830.7, 5., -2011.3]] {
+        for heading in [0., FRAC_PI_2, PI, -FRAC_PI_2, 0.3] {
+            let source = package(false)?;
+            let mut writer = PackageWriter::new();
+            for entry in source.entries() {
+                let mut data = bytes(&source, entry.tgi)?.unwrap().to_vec();
+                if entry.tgi.type_id == types::LDES {
+                    let place = [origin[0], origin[1], origin[2], heading];
+                    data[38..54].copy_from_slice(&place.map(f32::to_le_bytes).concat());
+                }
+                writer.add(entry.tgi, &data, false)?;
+            }
+            let turned = Arc::new(Package::from_bytes(writer.finish()?)?);
+            let _resources = mount_saved_world(turned.clone(), None, None)?;
+            let view = LotView::read(&turned, ID).unwrap();
+            for i in 0..100 {
+                let along = 0.05 * i as f32;
+                for [x, z] in [[-2., along], [8., along], [along, -2.], [along, 7.]] {
+                    let beside = view.world_point(LotPoint { x, y: 0., z });
+                    let point = tool_edit::on_ground(ID, beside).unwrap();
+                    let local = view.local(point);
+                    assert!(view.contains(local), "{origin:?} {heading} {local:?}");
+                    let [x, z] = on_lot([x, z], SIZE);
+                    assert!((local.x - x).abs() < 0.002 && (local.z - z).abs() < 0.002);
+                    assert_eq!(point[1], 5.);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What the frame holds: the owner, the image, the corners and the limits of
 /// the image of each strip on the ground.
 type Marks = Vec<(u64, u64, [[f32; 3]; 4], [f32; 4])>;

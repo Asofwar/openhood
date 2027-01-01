@@ -69,15 +69,20 @@ pub(crate) fn brush_ready(tool: u32, key: Tgi) -> bool {
     brush(tool, key).is_some()
 }
 
+/// How far a point at the border stays inside the lot, so that the rounding of
+/// world coordinates does not put it beside a turned lot.
+const BORDER: f32 = 0.001;
+
 /// The point of the ground of a lot that is nearest to a world point.
-pub(crate) fn on_ground(lot: u64, point: [f32; 3]) -> Option<[f32; 3]> {
-    use crate::route_search::world_lot::{on_lot, LotPoint, LotView};
+pub(crate) fn on_ground(lot: u64, [x, _, z]: [f32; 3]) -> Option<[f32; 3]> {
+    use crate::route_search::world_lot::{LotPoint, LotView};
     let package = save_resource_scope::active_package().ok()??;
     let view = LotView::read(&package, lot)?;
-    let local = view.local(point);
-    let [x, z] = on_lot([local.x, local.z], view.dimensions().map(|v| v as u32));
-    let y = view.floor(LotPoint { x, y: 0., z }, 0).ok()? as f32;
-    Some(view.world_point(LotPoint { x, y, z }))
+    let [x, z] = view.inset_world_xz([x, z], BORDER);
+    let local = view.local([x, 0., z]);
+    let y = view.floor(local, 0).ok()? as f32;
+    let [_, y, _] = view.world_point(LotPoint { y, ..local });
+    Some([x, y, z])
 }
 
 impl TerrainChange {
