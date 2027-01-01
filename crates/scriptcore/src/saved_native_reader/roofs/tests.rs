@@ -467,7 +467,7 @@ fn camera_scene() -> SavedCameraScene {
     let mut scene = SavedCameraScene::default();
     // SAFETY: the getter writes one scene.
     let status =
-        unsafe { crate::saved_native_reader::camera::openhood_get_saved_camera_v9(&mut scene) };
+        unsafe { crate::saved_native_reader::camera::openhood_get_saved_camera_v10(&mut scene) };
     assert_eq!(status, 1);
     scene
 }
