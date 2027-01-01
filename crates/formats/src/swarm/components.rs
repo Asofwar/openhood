@@ -217,6 +217,8 @@ pub struct Metaparticle {
 pub struct Decal {
     pub flags: u32,
     pub texture: u64,
+    /// The last byte tells what follows the lifetime: 0 starts it again, 1 ends
+    /// the decal and 2 keeps the last frame. The other two are not established.
     pub unknown: (u8, u32, u8),
     pub lifetime: f32,
     pub rotation: Curve,
@@ -230,7 +232,8 @@ pub struct Decal {
     pub texture_repeat: f32,
     pub texture_offset: [f32; 2],
     pub emit_color_map: u64,
-    /// Present from version 2; meaning not established.
+    /// Present from version 2. The number of the value that a parameter with
+    /// pairs of value and number holds for this record.
     pub trailing: u8,
 }
 

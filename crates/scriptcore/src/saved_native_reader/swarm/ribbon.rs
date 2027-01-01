@@ -434,6 +434,7 @@ impl Trail {
                         visit(
                             source,
                             ParticleDrawable {
+                                decal: false,
                                 batch_id: -1,
                                 override_set: None,
                                 sort_center,

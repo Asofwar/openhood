@@ -850,3 +850,193 @@ fn level_furniture_and_sims_refuse_an_edit_of_their_tiles() -> Result<()> {
     assert!(reader.unsupported_calls()?.is_empty());
     Ok(())
 }
+
+#[test]
+fn a_point_beside_a_turned_lot_is_brought_to_ground_of_that_lot() -> Result<()> {
+    use crate::route_search::world_lot::{on_lot, LotPoint, LotView};
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for origin in [[0., 5., 0.], [1830.7, 5., -2011.3]] {
+        for heading in [0., FRAC_PI_2, PI, -FRAC_PI_2, 0.3] {
+            let source = package(false)?;
+            let mut writer = PackageWriter::new();
+            for entry in source.entries() {
+                let mut data = bytes(&source, entry.tgi)?.unwrap().to_vec();
+                if entry.tgi.type_id == types::LDES {
+                    let place = [origin[0], origin[1], origin[2], heading];
+                    data[38..54].copy_from_slice(&place.map(f32::to_le_bytes).concat());
+                }
+                writer.add(entry.tgi, &data, false)?;
+            }
+            let turned = Arc::new(Package::from_bytes(writer.finish()?)?);
+            let _resources = mount_saved_world(turned.clone(), None, None)?;
+            let view = LotView::read(&turned, ID).unwrap();
+            for i in 0..100 {
+                let along = 0.05 * i as f32;
+                for [x, z] in [[-2., along], [8., along], [along, -2.], [along, 7.]] {
+                    let beside = view.world_point(LotPoint { x, y: 0., z });
+                    let point = tool_edit::on_ground(ID, beside).unwrap();
+                    let local = view.local(point);
+                    assert!(view.contains(local), "{origin:?} {heading} {local:?}");
+                    let [x, z] = on_lot([x, z], SIZE);
+                    assert!((local.x - x).abs() < 0.002 && (local.z - z).abs() < 0.002);
+                    assert_eq!(point[1], 5.);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What the frame holds: the owner, the image, the corners and the limits of
+/// the image of each strip on the ground.
+type Marks = Vec<(u64, u64, [[f32; 3]; 4], [f32; 4])>;
+
+fn marks() -> Marks {
+    use crate::particle_frame::ParticlePacketV4;
+    #[allow(unsafe_code)]
+    extern "C" fn keep(context: *mut std::ffi::c_void, packet: *const ParticlePacketV4) {
+        // SAFETY: the list below and the packet live through the visit.
+        let (out, packet) = unsafe { (&mut *context.cast::<Marks>(), &*packet) };
+        let base = &packet.base.base.base;
+        if packet.ribbon == 1 {
+            out.push((base.owner, base.primary, packet.quad.corners, base.uv));
+        }
+    }
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let (world, sounds) = (&reader.world, &mut reader.sounds);
+        reader
+            .particle_scene
+            .advance(0., world, sounds, &|_| Some(ID));
+    }
+    let mut out = Marks::new();
+    let context = std::ptr::from_mut(&mut out).cast();
+    assert!(
+        crate::saved_native_reader::swarm::openhood_visit_particle_frame_v4(Some(keep), context)
+            >= 0
+    );
+    out
+}
+
+/// A brush product of a tool with a round or a square tip. One for the height
+/// raises the ground.
+fn brush_product(tool: u32, type_id: u32, square: bool) -> Tgi {
+    let squares = [
+        0xc936_3bc5_0b11_5156,
+        0x1937_9451_e093_7c1c,
+        0x4dff_22c7_2899_b2bf,
+    ];
+    let fits = |key: &Tgi| {
+        tool_edit::brush(tool, *key).is_some_and(|brush| {
+            (tool != 15 || brush.operations[0] == 1)
+                && squares.contains(&brush.tip.instance) == square
+        })
+    };
+    let mut keys = crate::resources::keys_of_type(type_id).into_iter();
+    keys.find(fits).unwrap()
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH for the brushes and their marks"]
+fn a_brush_shows_its_width_and_state_on_the_ground() -> Result<()> {
+    use crate::{scene_pick::kind, user_tools, windows::pick};
+    use oh_formats::objd::build::{PAINT, SCULPT, WATER};
+    extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
+    }
+    // Another test of this process may have mounted the packages already.
+    crate::resources::oh_xml_enable(Some(no_xml));
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_saved_world(Arc::new(package(false)?), None, None)?;
+    let _reader = mount()?;
+    set_height(ID, 3., 2., 6.);
+    set_height(ID, 2., 3., 4.5);
+    crate::display_levels::set_active(ID);
+    user_tools::init_manager();
+    assert_eq!(
+        crate::saved_native_reader::swarm::openhood_set_swarm_view_v1(3., 9., -3., 0., -0.6, 0.8),
+        1
+    );
+    let pointer = |event: u32, [x, z]: [f32; 2]| {
+        let [x, y] = pick::point_at(kind::TERRAIN, 0, [x, 5., z]);
+        let button = if event == 2 { 0 } else { 1000 };
+        user_tools::input::mouse(event, x, y, button, 0);
+    };
+    let name = || {
+        let guid = marks().first().map(|mark| mark.0)?;
+        let readers = READERS.lock().unwrap();
+        let world = &readers.active.as_ref().unwrap().world;
+        world.effect(guid).map(|effect| effect.name.clone())
+    };
+    let message = |id, value| user_tools::input::generic(id, value, 0., 0, 0);
+    let states = [
+        (15, SCULPT, false, "terrainRaiseCir", "Active"),
+        (15, SCULPT, true, "terrainRaiseSq", "Active"),
+        (18, PAINT, false, "terrainPaintCir", "Add"),
+        (23, WATER, false, "waterPondCir", "Active"),
+    ];
+    for (tool, type_id, square, shape, active) in states {
+        let product = brush_product(tool, type_id, square);
+        assert!(user_tools::input::set(
+            tool as i32,
+            [product, user_tools::input::EMPTY, user_tools::input::EMPTY],
+            None,
+            0
+        ));
+        assert!(marks().is_empty(), "no mark before the pointer is there");
+        let own = tool_edit::brush(tool, product).unwrap().width;
+        message(79_094_647, 3. / own);
+        message(79_094_705, 5.);
+        pointer(2, [3., 2.5]);
+        assert_eq!(name(), Some(format!("{shape}Inactive")));
+        let marks_now = marks();
+        // Both contours lie around the pointer, and the outer one has the
+        // whole width of the brush.
+        let span = |axis: usize| {
+            let all = marks_now.iter().flat_map(|mark| mark.2);
+            let values: Vec<_> = all.map(|corner| corner[axis]).collect();
+            let low = values.iter().copied().fold(f32::MAX, f32::min);
+            (low, values.into_iter().fold(f32::MIN, f32::max))
+        };
+        let near = |(a, b): (f32, f32), c: f32, d: f32| (a - c).abs() < 0.1 && (b - d).abs() < 0.1;
+        assert!(
+            near(span(0), 1.5, 4.5) && near(span(2), 1., 4.),
+            "{shape} {:?}",
+            span(0)
+        );
+        pointer(0, [3., 2.5]);
+        assert_eq!(name(), Some(format!("{shape}{active}")));
+        pointer(3, [3., 2.5]);
+        pointer(2, [3.2, 2.5]);
+        assert_eq!(name(), Some(format!("{shape}Inactive")));
+        let owners: std::collections::BTreeSet<_> = marks().iter().map(|mark| mark.0).collect();
+        assert_eq!(owners.len(), 1, "the mark before it is gone");
+    }
+    // A stroke changes the ground below its mark and nothing beside it.
+    let product = brush_product(15, SCULPT, true);
+    assert!(user_tools::input::set(
+        15,
+        [product, user_tools::input::EMPTY, user_tools::input::EMPTY],
+        None,
+        0
+    ));
+    message(79_094_705, 0.);
+    let before = [1., 2., 3., 4., 5.].map(|x| level_height(x, 2., 0));
+    pointer(0, [3., 2.]);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    pointer(1, [3., 2.]);
+    let after = [1., 2., 3., 4., 5.].map(|x| level_height(x, 2., 0));
+    let changed: Vec<_> = (0..5).filter(|&i| before[i] != after[i]).collect();
+    assert_eq!(changed, [1, 2, 3]);
+    user_tools::shutdown_manager();
+    assert!(marks().is_empty());
+    pick::leave_scene();
+    crate::display_levels::set_active(0);
+    Ok(())
+}

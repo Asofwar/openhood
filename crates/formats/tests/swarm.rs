@@ -278,3 +278,33 @@ fn types_every_row_of_the_installed_swarm() -> Result<(), Box<dyn std::error::Er
     assert!(!sequence.elements.is_empty());
     Ok(())
 }
+
+#[test]
+fn a_decal_command_asks_for_a_decal_row() {
+    // The synthetic library has no row of kind 3, so its command is bad data
+    // and no longer a part that nothing can read.
+    let error = particle_effect(&synthetic_swarm(3), "fixture_effect").unwrap_err();
+    assert!(matches!(error, Error::Invalid("decal index")), "{error:?}");
+}
+
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR with the installed Swarm library"]
+fn installed_brush_marks_have_two_numbered_contours() -> Result<(), Box<dyn std::error::Error>> {
+    let game = std::path::PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").ok_or("game dir")?);
+    let package = Package::open(game.join("GameData/Shared/Packages/DeltaBuild0.package"))?;
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == RESOURCE_KEY)
+        .ok_or("missing Swarm resource")?;
+    let data = package.read(entry)?;
+    let library = Library::read(&data)?;
+    for name in ["terrainRaiseCirActive", "waterPondCirActive"] {
+        let effect = library.effect(name)?.ok_or("missing visual")?;
+        let mut sets: Vec<_> = effect.decals.iter().map(|d| d.trailing).collect();
+        sets.sort_unstable();
+        assert_eq!(sets, [0, 0, 1, 1], "{name}");
+        assert!(!effect.emitters.is_empty(), "{name}");
+    }
+    Ok(())
+}

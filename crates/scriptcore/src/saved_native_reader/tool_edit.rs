@@ -24,7 +24,7 @@ mod parcel;
 pub(crate) mod preview;
 pub(super) mod scene;
 pub(super) mod structure;
-pub(crate) use super::lot_terrain::tools::{brush_ready, Stroke};
+pub(crate) use super::lot_terrain::tools::{brush, brush_ready, on_ground, Stroke};
 #[cfg(test)]
 pub(super) use gesture::try_build;
 pub(crate) use gesture::{build, finish_area, roof_selection, Gesture};

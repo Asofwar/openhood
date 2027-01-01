@@ -2,8 +2,8 @@
 //! viewport, never from the last pointer position of a different view.
 
 use super::{
-    brush_index, events, hand, lists, same, tool_edit, Arc, Brush, Choice, Settings, Tool, EMPTY,
-    MANAGER,
+    brush_index, cursor, events, hand, lists, same, tool_edit, Arc, Brush, Choice, Settings, Tool,
+    EMPTY, MANAGER,
 };
 use crate::{saved_native_reader::wall_placement, scene_pick::kind};
 use anyhow::{bail, ensure, Context, Result};
@@ -12,7 +12,7 @@ use anyhow::{bail, ensure, Context, Result};
 pub(super) struct Hit {
     kind: u32,
     pub(super) id: u64,
-    point: [f32; 3],
+    pub(super) point: [f32; 3],
 }
 
 impl Hit {
@@ -158,10 +158,14 @@ pub(super) fn refresh() {
         let Some(tool) = manager.active.as_ref() else {
             return;
         };
-        let mut action = tool.action(Brush::default());
+        let brush = brush_index(tool.choice.id)
+            .map(|i| manager.settings.brushes[i])
+            .unwrap_or_default();
+        let mut action = tool.action(brush);
         action.set(&manager.settings);
         action
     };
+    cursor::show(&action.choice, action.brush);
     // A move of the pointer names no reason either.
     let _ = action.show();
 }
@@ -234,6 +238,7 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
     let Some(action) = action else {
         return;
     };
+    cursor::show(&action.choice, action.brush);
     if let Err(reason) = action.run(event, drop) {
         // A press that began nowhere has named its own reason. A move is not
         // over yet, and the release says what stopped it.
