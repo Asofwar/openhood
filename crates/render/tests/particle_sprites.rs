@@ -31,6 +31,7 @@ fn sprite_images_repeat_and_decode_srgb_before_the_presentation_curve() -> Resul
     // repeat of the image away. A clamped image would show the black texel.
     let key = (0, 0, 1);
     let sprite = ParticleSprite {
+        reflected: true,
         key,
         batch_id: -1,
         position: [0.; 3],
