@@ -210,7 +210,8 @@ impl Stage {
         std::fs::write(&file, serde_json::to_vec(&demo::courtyard())?)?;
         let render = SavedSceneRenderer::open()?;
         let lot = open_courtyard(&render, folder.path())?;
-        let colors = Arc::new(Compositor::new(&render.device, budget));
+        // The budgets here are in maps as they are drawn.
+        let colors = Arc::new(Compositor::unpacked(&render.device, budget));
         let scene = Scene::sharing(&render.device, &colors)?;
         Ok(Self {
             render,
