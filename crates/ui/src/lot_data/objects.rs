@@ -12,7 +12,11 @@ use oh_assets::{
     AssetRef, AssetServer, AssetState, Handle, LoadedAsset,
 };
 use oh_dbpf::Tgi;
-use oh_formats::{character_materials::Recipe, rcol::modl::CameraFade, types};
+use oh_formats::{
+    character_materials::Recipe,
+    rcol::modl::{CameraFade, FadeRange},
+    types,
+};
 use oh_render::preview::{
     CameraView, Instance, MipLevels, MirrorGlass, PrecipitationDraw, PreparedTexture, ViewFrustum,
     SHADOWLESS,
@@ -628,8 +632,9 @@ pub struct LotObjects {
     tree_opacity: BTreeMap<u32, f32>,
     /// Time of the last main frame.
     trees_faded_at: Option<Instant>,
-    /// Trees take the opacity of the view at once instead of fading to it.
-    trees_settled: bool,
+    /// For the picture of a lot models near its camera stay solid, and trees take
+    /// the opacity of the view at once instead of fading to it.
+    for_picture: bool,
     /// The last draw left objects out for want of memory on the card.
     card_full: bool,
 }
@@ -696,7 +701,7 @@ impl LotObjects {
             tree_fading: TreeFading::default(),
             tree_opacity: BTreeMap::new(),
             trees_faded_at: None,
-            trees_settled: false,
+            for_picture: false,
             card_full: false,
         };
         result.extend_lot(lot, Vec3::ZERO, |id| id);
@@ -815,7 +820,7 @@ impl LotObjects {
         self.set_exterior_lod(false);
         self.set_faded_models(&[]);
         self.tree_opacity.clear();
-        self.trees_settled = true;
+        self.for_picture = true;
     }
 
     pub(super) fn set_exterior_lod(&mut self, shell: bool) {
@@ -1530,7 +1535,7 @@ impl LotObjects {
         });
         let faded_at = self.trees_faded_at.replace(now).unwrap_or(now);
         let main_assets = FrameAssets {
-            fade: Some(if self.trees_settled {
+            fade: Some(if self.for_picture {
                 Duration::MAX
             } else {
                 now.saturating_duration_since(faded_at)
@@ -1716,7 +1721,11 @@ impl LotObjects {
                             tree_opacity.insert(placement.id, opacity);
                         }
                     }
-                } else if let Some(fade) = model.fade.as_ref().filter(|_| assets.fade.is_some()) {
+                } else if let Some(fade) = model.fade.as_ref().filter(|fade| {
+                    assets.fade.is_some()
+                        && !self.for_picture
+                        && (fade.range != FadeRange::Unset || self.stairs.contains(&placement.id))
+                }) {
                     opacity = self.tree_fading.by_boxes(fade, placement.in_model(eye));
                     clickable = opacity >= tree_fade::UNCLICKABLE;
                 }
@@ -2482,7 +2491,6 @@ mod tests {
     #[test]
     fn a_building_fades_for_the_main_camera_and_keeps_its_shadow() -> Result<()> {
         use crate::lot_data::demo;
-        use oh_formats::rcol::modl::FadeRange;
         let mut lot = demo::courtyard();
         lot.objects.truncate(1);
         lot.objects[0].position = [5., 0., 5.];
@@ -2539,6 +2547,68 @@ mod tests {
         // Shadows and mirrors keep the building.
         assert_eq!(drawn(beside(-1.), None)?, (1., true));
         assert_eq!(drawn(beside(2.1), main)?, (1., true));
+        Ok(())
+    }
+
+    #[test]
+    fn only_stairs_fade_without_a_range_and_no_model_in_the_picture_of_a_lot() -> Result<()> {
+        use crate::lot_data::demo;
+        let mut lot = demo::courtyard();
+        lot.objects.truncate(1);
+        lot.objects[0].position = [5., 0., 5.];
+        lot.objects[0].yaw = TAU / 4.;
+        lot.objects[0].scale = 1.;
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        objects.tree_fading = TreeFading::default();
+        let mut server = AssetServer::new(Vfs::new(Vec::new())?, 1, 1024)?;
+        server.register(|_, key| {
+            let mut lods = demo::model(key)?.unwrap();
+            for lod in &mut lods {
+                lod.colors.iter_mut().for_each(Vec::clear);
+            }
+            let bounds = [[-1., 0., -2.], [1., 8., 2.]];
+            let model = ObjectModel {
+                lods,
+                radius: 2.,
+                fade: Some(CameraFade {
+                    range: FadeRange::Unset,
+                    bounds,
+                    boxes: vec![bounds],
+                }),
+            };
+            Ok(LoadedAsset::new(model, 1))
+        })?;
+        let start = Instant::now();
+        let drawn = |metres: f32, stairs: &[u32], picture: bool| -> Result<f32> {
+            let mut objects = objects.clone();
+            objects.set_stairs(stairs.iter().copied().collect());
+            if picture {
+                objects.show_for_picture();
+            }
+            loop {
+                let assets = FrameAssets {
+                    server: &server,
+                    gpu: None,
+                    now: Instant::now(),
+                    fade: Some(Duration::ZERO),
+                    reflected: None,
+                };
+                // Turned by a quarter, the piece ends two metres from its place.
+                let eye = Vec3::new(7. + metres, 1., 5.);
+                let (frame, _) = objects.update_visible(assets, eye, None, None, |_| true);
+                if let Some(group) = frame.groups.first() {
+                    return Ok(group.instances[0].opacity);
+                }
+                ensure!(start.elapsed() < Duration::from_secs(5), "never loaded");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let stairs = [lot.objects[0].id];
+        for (metres, opacity) in [(1.1, 1.), (0.5, 0.5), (-0.5, 0.)] {
+            assert!((drawn(metres, &stairs, false)? - opacity).abs() < 1e-3);
+            assert_eq!(drawn(metres, &[], false)?, 1.);
+            assert_eq!(drawn(metres, &stairs, true)?, 1.);
+        }
         Ok(())
     }
 

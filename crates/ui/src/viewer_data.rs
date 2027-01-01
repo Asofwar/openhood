@@ -7,7 +7,10 @@ use anyhow::{ensure, Context, Result};
 use oh_assets::catalog::{visit_model_lods, Catalog};
 use oh_dbpf::Tgi;
 use oh_formats::{
-    rcol::{self, modl::CameraFade},
+    rcol::{
+        self,
+        modl::{CameraFade, FadeRange},
+    },
     texture, types,
 };
 use oh_render::preview::{
@@ -587,7 +590,13 @@ pub(crate) fn load_placed_geometry(
             });
         });
         match visited {
-            Ok(found) => fade = fade.or(found),
+            Ok(Some(found)) => {
+                // A range that some model names counts before none.
+                if (fade.as_ref()).is_none_or(|fade: &CameraFade| fade.range == FadeRange::Unset) {
+                    fade = Some(found);
+                }
+            }
+            Ok(None) => {}
             Err(error) => last_error = Some(error),
         }
     }

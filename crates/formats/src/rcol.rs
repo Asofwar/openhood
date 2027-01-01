@@ -266,7 +266,7 @@ impl Rcol<'_> {
     /// How the model of the first MODL block fades in front of the camera.
     pub fn camera_fade(&self) -> Result<Option<modl::CameraFade>, Error> {
         let modl = self.chunks.iter().find(|chunk| chunk.has_tag(b"MODL"));
-        modl.map_or(Ok(None), |chunk| modl::camera_fade(chunk.data))
+        modl.map(|chunk| modl::camera_fade(chunk.data)).transpose()
     }
 
     /// Decodes the first internal MLOD block into a triangle mesh.

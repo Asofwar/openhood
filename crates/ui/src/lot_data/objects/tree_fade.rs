@@ -1,4 +1,4 @@
-//! Hides trees and buildings close to the camera, as the original does.
+//! Hides trees, buildings and stairs close to the camera, as the original does.
 
 use std::{io::ErrorKind, path::Path, time::Duration};
 
@@ -169,12 +169,14 @@ impl TreeFading {
     }
 
     /// Opacity of a model for an eye in the space of that model. The distance to
-    /// a box is the longest of its three parts along the axes.
+    /// a box is the longest of its three parts along the axes. A model without a
+    /// range is taken for a piece of stairs, which fades over one metre.
     pub(super) fn by_boxes(&self, fade: &CameraFade, eye: Vec3) -> f32 {
         let [start, finish] = match fade.range {
             FadeRange::From(start) => [start, 0.],
             FadeRange::RabbitHole => self.rabbit_holes,
             FadeRange::Object => self.objects,
+            FadeRange::Unset => [1., 0.],
         };
         let distance = |&[low, high]: &[[f32; 3]; 2]| {
             (Vec3::from(low) - eye)
@@ -288,6 +290,10 @@ mod tests {
         assert_eq!(at(&fade, 16., 2., 0.), 0.);
         fade.range = FadeRange::From(1.);
         assert_eq!(at(&fade, 10.5, 2., 0.), 0.5);
+        fade.range = FadeRange::Unset;
+        for (x, opacity) in [(11.5, 1.), (11., 1.), (10.5, 0.5), (10., 0.)] {
+            assert_eq!(at(&fade, x, 2., 0.), opacity);
+        }
         fade.range = FadeRange::From(0.);
         assert_eq!(at(&fade, 8., 2., 0.), 1.);
     }
