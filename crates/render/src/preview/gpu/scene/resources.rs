@@ -59,6 +59,8 @@ pub(super) struct MaterialPipelines {
     pub meteor_shadow: Option<RenderPipeline>,
     pub terrain: Option<RenderPipeline>,
     pub baked_terrain_fog: Option<RenderPipeline>,
+    /// `regular` with the light map of the world, for the streets.
+    pub street: Option<RenderPipeline>,
     pub baked_lot: Option<RenderPipeline>,
     pub depth_only: bool,
 }
@@ -420,6 +422,15 @@ impl Resources {
                 &color_layout,
                 &shader,
                 ("shaded_baked_terrain_fog", "terrain_fog_vertex"),
+                None,
+                &vertex_layouts(false),
+                None,
+            )),
+            street: Some(scene_pipeline(
+                device,
+                &terrain_layout,
+                &shader,
+                ("shaded_street", vertex_entry(false)),
                 None,
                 &vertex_layouts(false),
                 None,
@@ -1038,6 +1049,7 @@ fn scene_pipelines(
             )
         }),
         baked_terrain_fog: None,
+        street: None,
         baked_lot: None,
         depth_only: shadow_bias.is_some(),
     }

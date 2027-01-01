@@ -152,6 +152,8 @@ pub struct GpuMesh {
     rugs: Vec<usize>,
     mirrors: Option<MirrorParts>,
     terrain_paint: Option<terrain_paint::TerrainPaintGpu>,
+    /// The world ground whose light maps light this street at night.
+    street_light: Option<terrain_paint::TerrainPaintGpu>,
     sea_surface: Option<sea::SeaSurface>,
     is_terrain: bool,
     meteor_shadow: bool,
@@ -586,6 +588,18 @@ impl GpuMesh {
         self.terrain_paint = Some(paint);
         self.mark_as_terrain();
         true
+    }
+
+    /// Lights this street at night by the light maps of the ground of `source`, which
+    /// it shares. The mesh uses the lot-local coordinate frame of the source mesh.
+    /// Returns false if the source has no light maps.
+    pub fn light_street_by(&mut self, source: &GpuMesh) -> bool {
+        self.street_light = source
+            .terrain_paint
+            .as_ref()
+            .filter(|paint| paint.light_maps)
+            .and_then(terrain_paint::TerrainPaintGpu::world_only);
+        self.street_light.is_some()
     }
 
     /// The live paint of this terrain, to be repainted away from the frames.
@@ -2030,6 +2044,32 @@ impl PreviewRenderer {
         Ok(())
     }
 
+    /// Lights a street on one chunk of the distant atlas at night, like
+    /// [`GpuMesh::light_street_by`]. Returns false if the atlas has no light there.
+    pub fn light_street_by_far_tile(
+        &self,
+        device: &Device,
+        mesh: &mut GpuMesh,
+        atlas: &GpuFarTerrainAtlas,
+        origin: [u32; 2],
+    ) -> Result<bool> {
+        mesh.street_light = atlas
+            .tiles
+            .get(&origin)
+            .filter(|tile| tile.light_map)
+            .map(|_| {
+                terrain_paint::bind_far_tile(
+                    device,
+                    &self.terrain_paint_layout,
+                    &self.far_tile_parameters,
+                    atlas,
+                    origin,
+                )
+            })
+            .transpose()?;
+        Ok(mesh.street_light.is_some())
+    }
+
     /// Attaches installed reflective water to a static mesh with world XZ UVs and depth in normal X.
     /// Water uses the main translucent pass and is excluded from shadow and probe captures.
     pub fn set_sea_surface(
@@ -2289,6 +2329,7 @@ impl PreviewRenderer {
             rugs: mesh.rugs.clone(),
             mirrors: None,
             terrain_paint: None,
+            street_light: None,
             sea_surface: None,
             is_terrain: false,
             meteor_shadow: false,

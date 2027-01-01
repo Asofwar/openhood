@@ -1157,6 +1157,109 @@ fn lamps_light_the_near_ground_at_night_as_they_light_the_far_one() -> anyhow::R
     Ok(())
 }
 
+/// The light map of the world lights a street at night as it lights the ground,
+/// from the paint of the lot and from the atlas of the distant land.
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn lamps_light_a_street_at_night() -> anyhow::Result<()> {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    if cfg!(windows) {
+        descriptor.backends = wgpu::Backends::DX12;
+    }
+    let instance = wgpu::Instance::new(descriptor);
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let gpu = (&device, &queue);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+    let target = RenderTarget::new(&device, [97; 2]);
+    let plane = TerrainGrid::new([1; 2], 8.0, &[0.0; 4])?.mesh(1)?;
+    let gray = solid_texture(1, [128, 128, 128, 255]);
+    let base = preview.upload_images(&device, &queue, &[gray]);
+    let upload = || preview.upload(&device, &plane, &base, &[Some(0)]);
+    let (mut ground, mut street, mut far) = (upload()?, upload()?, upload()?);
+
+    // The ground under the street has a color of its own, which must not show.
+    let colors = [vec![solid_texture(2, [255, 0, 255, 255])]];
+    let source = WorldTerrainPaint {
+        origin: [64.0; 2],
+        axes: [[1.0, 0.0], [0.0, 1.0]],
+        detail: 1.0,
+        colors: &colors,
+        chunks: &[WorldTerrainChunk {
+            origin: [0, 0],
+            layers: &[0],
+            masks: &[],
+        }],
+    };
+    let budget = 2 * 1024 * 1024;
+    let maps = |color| [vec![solid_texture(2, color)]];
+    let (black, green) = (maps([0, 0, 0, 255]), maps([0, 100, 0, 255]));
+    let lights = |colors| WorldTerrainLightMaps {
+        radius: 10.0,
+        colors,
+        origins: &[[0, 0]],
+    };
+    assert!(!street.light_street_by(&ground), "no paint yet");
+    preview.set_world_terrain_sources(
+        gpu,
+        &mut ground,
+        &[],
+        [0; 2],
+        (&source, None, Some(&lights(&black))),
+        budget,
+    )?;
+    let atlas = preview.upload_world_far_atlas(
+        gpu,
+        &WorldFarTerrainSource {
+            origin: source.origin,
+            axes: source.axes,
+            origins: &[[0, 0]],
+            colors: &colors,
+            light_maps: Some(lights(&green)),
+            normal_maps: None,
+        },
+        budget,
+    )?;
+
+    let center = |mesh: &_, glow| -> anyhow::Result<[u8; 4]> {
+        let camera = CameraView::look_at([4.0, 2.0, 4.0], [4.0, 0.0, 4.0], 1.0, [0.1, 100.0])?
+            .with_night_glow(glow);
+        let scene = SceneBatches {
+            surfaces: &[StaticBatch { mesh, parts: None }],
+            objects: None,
+        };
+        let light = SceneLight {
+            toward_light: [0.0, 1.0, 0.0],
+            shadows: false,
+            timestamps: false,
+        };
+        renderer.draw(gpu, &preview, &target, &camera, &scene, light)?;
+        let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+        Ok(pixels[48 * 97 + 48])
+    };
+    let plain = center(&street, 1.0)?;
+    assert!(street.light_street_by(&ground));
+    let dark = center(&street, 1.0)?;
+    // A lamp drawn into the map of the ground reaches the street too.
+    ground.update_world_light_map(&queue, 0, &green[0])?;
+    let lit = center(&street, 1.0)?;
+    let day = center(&street, 0.0)?;
+    assert!(preview.light_street_by_far_tile(&device, &mut far, &atlas, [0, 0])?);
+    let distant = center(&far, 1.0)?;
+    assert!(!preview.light_street_by_far_tile(&device, &mut far, &atlas, [256, 0])?);
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("street light GPU validation: {error}");
+    }
+    assert_eq!(dark, plain, "the street keeps its own color");
+    assert!(lit[1] > dark[1] + 10, "lit {lit:?}, unlit {dark:?}");
+    assert_eq!([lit[0], lit[2]], [dark[0], dark[2]]);
+    assert_eq!(day, dark, "no lamp shows by day");
+    assert_eq!(distant, lit);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a local wgpu adapter"]
 fn far_world_normal_map_lights_only_unpainted_far_terrain() -> anyhow::Result<()> {

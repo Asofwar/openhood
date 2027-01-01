@@ -67,7 +67,7 @@ fn shaded_plant(plant: PlantVarying) -> @location(0) vec4<f32> {
     if plant.interior_flag != 0.0 {
         lit = room_fog(color.rgb * (2.0 * plant.light), plant.world);
     } else {
-        lit = shade_exterior(input, color, true, light_visibility(plant.world));
+        lit = shade_exterior(input, color, true, light_visibility(plant.world), vec3(0.0));
     }
     return encode_scene_lighting(parcel_color(input, lit), 0.0);
 }

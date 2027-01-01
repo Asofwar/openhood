@@ -177,7 +177,12 @@ impl LandJob {
         );
         land.set_world_terrain_near_detail(gpu.1, 1, place.settings.near_baked_texel_metres());
         let streets = streets
-            .map(|streets| upload_streets(gpu, preview, streets))
+            .map(|streets| {
+                upload_streets(gpu, preview, streets, |mesh, _| {
+                    mesh.light_street_by(&land);
+                    Ok(())
+                })
+            })
             .transpose()?
             .and_then(|mut chunks| chunks.pop());
         Ok(LandPiece {
