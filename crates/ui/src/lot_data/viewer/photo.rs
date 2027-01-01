@@ -235,7 +235,7 @@ impl PictureWait {
 /// loads, or it found no room in the memory and [`PictureWait`] gives it time.
 pub(super) fn probe_waits(
     wait: &mut Option<PictureWait>,
-    objects: &BTreeMap<u32, ObjectStatus>,
+    objects: &ObjectStates,
     now: Instant,
 ) -> Result<bool> {
     let count = |kind: fn(&ObjectStatus) -> bool| objects.values().filter(|&s| kind(s)).count();

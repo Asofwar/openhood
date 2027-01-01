@@ -979,6 +979,7 @@ impl NativeObjects {
             let appearance = self.world.get::<Appearance>(entity).copied();
             let appearance = appearance.unwrap_or(Appearance::from_catalog(false, false));
             self.add_scene_node(handle, entity, &appearance);
+            self.redrawn(owner);
         }
         self.material_messages
             .push_back(SceneMessage { entity, action });
@@ -1028,6 +1029,7 @@ impl NativeObjects {
                         // Re-entry revalidates the same node without replacing its model.
                         draw.revision = draw.revision.wrapping_add(1);
                     }
+                    self.redrawn_entity(message.entity);
                     continue;
                 }
                 let mut drawables = self

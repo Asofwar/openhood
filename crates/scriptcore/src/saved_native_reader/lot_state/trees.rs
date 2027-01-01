@@ -80,6 +80,12 @@ struct Owner {
     instances: Vec<Instance>,
 }
 
+/// Whether the saved model of a tree names its plant. The catalog knows that
+/// of any other.
+pub(in crate::saved_native_reader) fn is_plant(model: &Tgi) -> bool {
+    matches!(model.type_id, speedtree::SPT | types::SPT2)
+}
+
 /// The plant and where each of them stands with its owner at `current`,
 /// which is where the first one stands.
 pub(in crate::saved_native_reader) fn plants(
@@ -92,8 +98,7 @@ pub(in crate::saved_native_reader) fn plants(
     let model = match components.and_then(|c| c.tree.as_ref()) {
         Some(tree) => tree.key,
         None => {
-            let plant = |key: &Tgi| matches!(key.type_id, speedtree::SPT | types::SPT2);
-            let source = match object.visual.filter(plant) {
+            let source = match object.visual.filter(is_plant) {
                 Some(key) => key,
                 None => crate::catalog_products::object_entry(object.catalog?)?.speedtree?,
             };

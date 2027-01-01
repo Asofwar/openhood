@@ -44,7 +44,7 @@ use super::{
     },
     interior_lightmap_solver::{self, SolverLightmaps},
     interior_lightmaps,
-    objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
+    objects::{self, LotObjectGpu, LotObjects, ObjectStates, ObjectStatus},
     outer_shading, prepare_terrain_with_holes,
     structures::{
         self, prepare_with_openings, BuildingView, RoofDetails, RoofVisibility, StructureKind,
@@ -699,6 +699,7 @@ pub struct OpenLot {
     individual_object_draws: bool,
     probe_yaw: f32,
     exterior_probe: Option<ExteriorProbe>,
+    created: created_models::CreatedRows,
     /// Whether mirrors show the scene or only the environment probe.
     reflections: bool,
     /// What the mirrors of the last frame showed, one for each plane.
@@ -1763,6 +1764,7 @@ fn prepare_open_lot(
         probe_yaw: world_heading.unwrap_or_default(),
         houseboat,
         exterior_probe,
+        created: Default::default(),
         reflections: true,
         mirror_pictures: Vec::new(),
         glass_watch: Default::default(),
@@ -3561,6 +3563,7 @@ impl OpenLot {
                         (SceneProbe::views(camera, self.probe_yaw)?, light, 0)
                     }
                 };
+                self.created.show_in_probe(&mut probe.objects)?;
                 let mut frame = probe
                     .objects
                     .update_probe(&self.assets, &views, &self.object_gpu);
@@ -4199,7 +4202,7 @@ impl OpenLot {
                     .map(|id| format!("Object {id}: FlatMirror reflection probe is unavailable")),
             );
         }
-        for (id, state) in frame.objects {
+        for (id, state) in frame.objects.in_order() {
             match state {
                 ObjectStatus::Loading => status.loading += 1,
                 ObjectStatus::Hidden => status.hidden += 1,
