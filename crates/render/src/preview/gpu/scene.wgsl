@@ -295,12 +295,12 @@ fn seasonal_color(source: vec4<f32>, input: VertexOutput, front: bool) -> vec4<f
 
 // Sun, probe, highlight and local fog of an outdoor object.
 fn shade_exterior(
-    input: VertexOutput, color: vec4<f32>, front: bool, visibility: f32,
+    input: VertexOutput, color: vec4<f32>, front: bool, visibility: f32, glow: vec3<f32>,
 ) -> vec3<f32> {
     return outside_air(
         input,
         shade_exterior_material(input, color, front, visibility, vec3(0.0)) + input.interior_light
-            + shine(input, front, visibility),
+            + color.rgb * glow + shine(input, front, visibility),
     );
 }
 
@@ -313,6 +313,11 @@ fn outside_air(input: VertexOutput, lit: vec3<f32>) -> vec3<f32> {
 }
 
 fn scene_color(input: VertexOutput, front: bool) -> vec4<f32> {
+    return scene_color_with_glow(input, front, vec3(0.0));
+}
+
+// `glow` is the light of the lamps at night from the light map of the world.
+fn scene_color_with_glow(input: VertexOutput, front: bool, glow: vec3<f32>) -> vec4<f32> {
     var bloom_alpha = 0.0;
     if sunlight.raw_color.y != 0.0 && authored_material.bloom_and_tint.x > 0.0 {
         let alpha = textureSample(diffuse, material_bloom_sampler, input.uv).a;
@@ -348,7 +353,7 @@ fn scene_color(input: VertexOutput, front: bool) -> vec4<f32> {
         );
         lit = room_fog(lit, input.world);
     } else {
-        lit = shade_exterior(input, color, front, visibility);
+        lit = shade_exterior(input, color, front, visibility, glow);
     }
     if input.world.y < input.waterline { discard; }
     return encode_scene_lighting(parcel_color(input, lit), bloom_alpha);
@@ -964,6 +969,33 @@ fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool)
     return encode_terrain_fog(
         parcel_color(input, lit + terrain.mapped_light), input.terrain_fog, input.terrain_water_depth, bloom_alpha,
     );
+}
+
+// The light of the lamps at a place of the world, from the map of its chunk.
+fn street_glow(input: VertexOutput) -> vec3<f32> {
+    let lot = input.world.xz;
+    let world = world_paint.transform.xy
+        + lot.x * world_paint.transform.zw + lot.y * world_paint.shape.xy;
+    let dx = dpdx(world / 256.0);
+    let dy = dpdy(world / 256.0);
+    if sunlight.diffuse_probe.w <= 0.0 { return vec3(0.0); }
+    for (var index = 0u; index < u32(world_paint.shape.w); index += 1u) {
+        let local = world - vec2<f32>(world_paint.chunks[index].info.xy);
+        // A street ends at the edge of its chunk, up to the rounding of its place.
+        if all(local >= vec2(-0.5)) && all(local < vec2(256.5)) {
+            let layer = world_paint.light_layers[index];
+            if layer == 0xffffffffu { return vec3(0.0); }
+            return lamp_glow(textureSampleGrad(
+                world_far_lights, world_composite_sampler, local / 256.0, layer, dx, dy,
+            ).rgb);
+        }
+    }
+    return vec3(0.0);
+}
+
+@fragment
+fn shaded_street(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return scene_color_with_glow(input, front, street_glow(input));
 }
 
 @fragment
