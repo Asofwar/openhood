@@ -49,6 +49,7 @@ mod chain;
 mod death;
 mod event;
 mod follow;
+mod hold;
 mod input;
 mod save;
 mod speed;
@@ -1424,6 +1425,10 @@ impl Session {
                     let hide: Box<dyn Fn()> = Box::new(move || window.set_visible(false));
                     hide
                 });
+                #[cfg(windows)]
+                {
+                    app.hold.clip = cc.winit_window().cloned().map(hold::on_monitor_of);
+                }
                 app.redraw = cc.winit_window().cloned().map(|window| {
                     let redraw: Box<dyn Fn()> = Box::new(move || window.request_redraw());
                     redraw
@@ -1501,6 +1506,7 @@ struct LiveApp<'a> {
     /// Asks the window itself for the next frame.
     redraw: Option<Box<dyn Fn()>>,
     ghost: Ghost,
+    hold: hold::Hold,
     session: &'a mut Session,
 }
 
@@ -1521,6 +1527,7 @@ impl<'a> LiveApp<'a> {
             leaving: false,
             redraw: None,
             ghost: Ghost::default(),
+            hold: hold::Hold::default(),
             session,
         }
     }
@@ -1740,6 +1747,7 @@ impl LiveApp<'_> {
         // Also before a pass that is not drawn: eframe closes the window after
         // any call that does not refuse the request.
         self.hear_close(ctx);
+        self.hold_mouse(ctx);
         if !std::mem::replace(&mut self.undrawn, true) {
             // Only the next call can tell whether this pass was drawn.
             self.request_frame(ctx);
@@ -1772,6 +1780,15 @@ impl LiveApp<'_> {
         if self.session.hear_close(requested) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+    }
+
+    /// Keeps the mouse on the full screen of a player, so that the camera
+    /// scrolls at every edge beside a second monitor too.
+    fn hold_mouse(&mut self, ctx: &egui::Context) {
+        // A script with the input may also answer the game as a player.
+        let played = self.session.attended && self.session.input.is_none();
+        let on = played && !self.ends() && ctx.input(|input| hold::in_use(input.viewport()));
+        self.hold.set(on);
     }
 
     /// Asks eframe for the next frame.
@@ -3200,7 +3217,12 @@ pub(super) mod tests {
 
     impl UnseenRig<'_, '_> {
         fn drawn(&mut self) -> Vec<egui::ViewportCommand> {
+            self.drawn_in(Default::default())
+        }
+
+        fn drawn_in(&mut self, window: egui::ViewportInfo) -> Vec<egui::ViewportCommand> {
             let input = egui::RawInput {
+                viewports: [(egui::ViewportId::ROOT, window)].into_iter().collect(),
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(320., 180.),
@@ -3238,6 +3260,62 @@ pub(super) mod tests {
             }
             commands
         }
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, draws no scene"]
+    fn the_mouse_is_held_only_in_a_full_screen_with_the_focus() -> Result<()> {
+        let state = |fullscreen, focused, minimized| egui::ViewportInfo {
+            fullscreen,
+            focused,
+            minimized,
+            ..Default::default()
+        };
+        let (yes, no) = (Some(true), Some(false));
+        let played = || state(yes, yes, no);
+        let held = Arc::new(Mutex::new(false));
+        // The last way out is the end of the window itself.
+        for end in ["closing", "error", "device", "window"] {
+            let mouse = held.clone();
+            let (_window, _served) =
+                unseen_session(hud::Source::empty_fixture(), None, [0, 0], |rig| {
+                    let clip = mouse.clone();
+                    // Never the real one: it would take the mouse of the user.
+                    rig.app.hold.clip = Some(Box::new(move |on| *clip.lock().unwrap() = on));
+                    let holds = |rig: &mut UnseenRig, window| {
+                        rig.drawn_in(window);
+                        *mouse.lock().unwrap()
+                    };
+                    assert!(!holds(rig, played()), "nobody plays");
+                    rig.app.session.attended = true;
+                    for window in [
+                        state(yes, no, no),
+                        state(yes, None, no),
+                        state(no, yes, no),
+                        state(None, yes, no),
+                        state(yes, yes, yes),
+                    ] {
+                        assert!(holds(rig, played()));
+                        // winit frees the mouse now and then.
+                        *mouse.lock().unwrap() = false;
+                        assert!(holds(rig, played()));
+                        assert!(!holds(rig, window.clone()), "{window:?}");
+                    }
+                    rig.app.session.input = Some(input::Player::new(Default::default()));
+                    assert!(!holds(rig, played()), "a script has the input");
+                    rig.app.session.input = None;
+                    assert!(holds(rig, played()));
+                    match end {
+                        "closing" => rig.app.session.closing = true,
+                        "error" => rig.app.session.result = Err(anyhow::anyhow!("a script")),
+                        "device" => rig.app.device.lose(),
+                        _ => return,
+                    }
+                    assert!(!holds(rig, played()), "{end}");
+                })?;
+            assert!(!*held.lock().unwrap(), "{end}");
+        }
+        Ok(())
     }
 
     /// Runs `test` and returns the results of the window and of the server.
