@@ -192,6 +192,7 @@ fn destroy_children_with(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEven
 
 impl WindowRegistry {
     /// Geometric hit testing stays independent of modal input routing.
+    /// An open list hangs at the main window, but belongs to its combo box.
     pub(super) fn modal_target(&self, hit: Option<u32>) -> Option<u32> {
         let Some(&active) = self.modals.last() else {
             return hit;
@@ -201,7 +202,10 @@ impl WindowRegistry {
             if node == active {
                 return hit;
             }
-            ancestor = self.windows.get(&node).and_then(|w| w.parent);
+            ancestor = self
+                .input
+                .list_owner(node)
+                .or_else(|| self.windows.get(&node).and_then(|w| w.parent));
         }
         Some(active)
     }

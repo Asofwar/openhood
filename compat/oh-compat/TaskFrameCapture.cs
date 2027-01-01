@@ -1141,7 +1141,7 @@ namespace OpenHood.Compat
                         var target = site.Operand as MethodReference;
                         try
                         {
-                            var layout = MintLayout.Build(source);
+                            var layout = MintLayout.Of(source);
                             bool known = target != null && layout.TryGetReturn(site, out resume);
                             word = known ? (uint)resume : 0;
                             int arguments = target == null ? 0 : target.Parameters.Count + (target.HasThis ? 1 : 0);

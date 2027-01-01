@@ -200,6 +200,9 @@ namespace OpenHood.Compat
 
         private sealed class Plan
         {
+            // The instructions of each body that was read, never changed after that.
+            private static readonly Dictionary<MethodBase, List<Op>> known = new Dictionary<MethodBase, List<Op>>();
+
             internal SavedTaskFrame Frame;
             internal int Index;
             internal MethodInfo Method;
@@ -300,7 +303,7 @@ namespace OpenHood.Compat
                 MintLayout layout;
                 try
                 {
-                    layout = MintLayout.Build(definition);
+                    layout = MintLayout.Of(definition);
                 }
                 catch (NotSupportedException error)
                 {
@@ -471,6 +474,20 @@ namespace OpenHood.Compat
             }
 
             private static List<Op> Read(byte[] il, int index, MethodBase method)
+            {
+                lock (known)
+                {
+                    List<Op> ops;
+                    if (!known.TryGetValue(method, out ops))
+                    {
+                        ops = Parse(il, index, method);
+                        known.Add(method, ops);
+                    }
+                    return ops;
+                }
+            }
+
+            private static List<Op> Parse(byte[] il, int index, MethodBase method)
             {
                 var ops = new List<Op>();
                 for (int offset = 0; offset < il.Length;)
