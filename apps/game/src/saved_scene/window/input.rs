@@ -19,7 +19,7 @@ pub(super) const VARIABLE: &str = "OPENHOOD_LIVE_INPUT";
 const MAX_DELAY_MS: u64 = 600_000;
 
 /// A checked input script.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct LiveInput {
     /// Pictures are saved here, beside the script.
     folder: PathBuf,

@@ -49,6 +49,7 @@ mod chain;
 mod death;
 mod event;
 mod follow;
+mod hold;
 mod input;
 mod save;
 mod speed;
@@ -1043,6 +1044,7 @@ impl LiveWindow {
             attended: self.attended && target.is_none(),
             worker: self.worker,
             placement: self.placement,
+            full_screen: self.source.start,
             ..Session::new(self.surface, link, target)
         };
         let (gpu, source) = (self.gpu, self.source);
@@ -1180,6 +1182,9 @@ struct Session {
     close_heard: bool,
     /// Where the window last was, for the one that follows it.
     placement: Option<egui::ViewportInfo>,
+    /// The full screen size of the profile or of the last script request, for
+    /// this window and the one that follows it.
+    full_screen: Option<[u32; 2]>,
     /// How many windows ended in a panic of egui's renderer.
     panics: u64,
     /// The last finished step ran while nobody saw the window.
@@ -1206,6 +1211,7 @@ impl Session {
             attended: false,
             close_heard: false,
             placement: None,
+            full_screen: None,
             panics: 0,
             returning: false,
         }
@@ -1448,7 +1454,7 @@ impl Session {
                     .wgpu_render_state
                     .clone()
                     .context("live window requires wgpu")?;
-                let hud = hud::Layer::for_window(source.clone(), self.target.is_none());
+                let hud = self.hud(source);
                 if let Some(window) = cc.winit_window().filter(|_| self.minimized()) {
                     // In this order: winit hides a window that it minimises
                     // before it is visible, and the taskbar loses it.
@@ -1460,6 +1466,10 @@ impl Session {
                     let hide: Box<dyn Fn()> = Box::new(move || window.set_visible(false));
                     hide
                 });
+                #[cfg(windows)]
+                {
+                    app.hold.clip = cc.winit_window().cloned().map(hold::on_monitor_of);
+                }
                 app.redraw = cc.winit_window().cloned().map(|window| {
                     let redraw: Box<dyn Fn()> = Box::new(move || window.request_redraw());
                     redraw
@@ -1475,12 +1485,24 @@ impl Session {
         last.is_some_and(|window| window.minimized == Some(true))
     }
 
+    fn hud(&self, source: &hud::Source) -> hud::Layer {
+        let mut hud = hud::Layer::for_window(source.clone(), self.target.is_none());
+        hud.fullscreen_extent = self.full_screen;
+        hud
+    }
+
     fn viewport(&self) -> egui::ViewportBuilder {
         let window = egui::ViewportBuilder::default().with_inner_size([1280., 720.]);
+        let chosen = self.full_screen.is_some();
         let Some(last) = &self.placement else {
-            return window;
+            return if chosen {
+                window.with_fullscreen(true)
+            } else {
+                window
+            };
         };
-        let (maximized, fullscreen) = (last.maximized == Some(true), last.fullscreen == Some(true));
+        let maximized = last.maximized == Some(true);
+        let fullscreen = last.fullscreen.unwrap_or(chosen);
         let window = window
             .with_maximized(maximized)
             .with_fullscreen(fullscreen)
@@ -1525,6 +1547,7 @@ struct LiveApp<'a> {
     /// Asks the window itself for the next frame.
     redraw: Option<Box<dyn Fn()>>,
     ghost: Ghost,
+    hold: hold::Hold,
     session: &'a mut Session,
 }
 
@@ -1545,6 +1568,7 @@ impl<'a> LiveApp<'a> {
             leaving: false,
             redraw: None,
             ghost: Ghost::default(),
+            hold: hold::Hold::default(),
             session,
         }
     }
@@ -1692,6 +1716,7 @@ impl<'a> LiveApp<'a> {
             if self.hud.apply_control(ui) || self.session.reached_target() {
                 return Ok(true);
             }
+            self.session.full_screen = self.hud.fullscreen_extent;
             self.target(ui, rect);
             {
                 let viewport = self.session.surface.lock();
@@ -1763,6 +1788,7 @@ impl LiveApp<'_> {
         // Also before a pass that is not drawn: eframe closes the window after
         // any call that does not refuse the request.
         self.hear_close(ctx);
+        self.hold_mouse(ctx);
         if !std::mem::replace(&mut self.undrawn, true) {
             // Only the next call can tell whether this pass was drawn.
             self.request_frame(ctx);
@@ -1795,6 +1821,15 @@ impl LiveApp<'_> {
         if self.session.hear_close(requested) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+    }
+
+    /// Keeps the mouse on the full screen of a player, so that the camera
+    /// scrolls at every edge beside a second monitor too.
+    fn hold_mouse(&mut self, ctx: &egui::Context) {
+        // A script with the input may also answer the game as a player.
+        let played = self.session.attended && self.session.input.is_none();
+        let on = played && !self.ends() && ctx.input(|input| hold::in_use(input.viewport()));
+        self.hold.set(on);
     }
 
     /// Asks eframe for the next frame.
@@ -2045,6 +2080,48 @@ pub(super) mod tests {
         assert!(!session.minimized());
         assert_eq!(session.viewport().position, Some(egui::pos2(60., 5.)));
         assert!(!session.closing);
+    }
+
+    /// The first window and one that replaces it, with the layout of the HUD.
+    #[test]
+    fn a_window_starts_in_the_full_screen_mode_of_the_session() -> Result<()> {
+        thread_local! {
+            static SIZE: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+        }
+        let (link, _server) = step::pair();
+        let mut session = Session::new(Surface::new(7, no_display), link, None);
+        let source = hud::Source::empty_fixture();
+        assert_eq!(session.viewport().fullscreen, None);
+        assert_eq!(session.hud(&source).fullscreen_extent, None);
+
+        session.full_screen = Some([1280, 720]);
+        assert_eq!(session.viewport().fullscreen, Some(true));
+        session.note_window(&egui::ViewportInfo {
+            fullscreen: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(session.viewport().fullscreen, Some(true));
+        let mut hud = session.hud(&source);
+        let monitor = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2560., 1440.));
+        let mut frame = Ok(());
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            let resize = |_, size| {
+                SIZE.set(size);
+                Ok(())
+            };
+            frame = hud.begin_frame(ui, monitor, resize).map(|_| ());
+        });
+        output.textures_delta.clear();
+        frame?;
+        assert_eq!(SIZE.get(), [1280, 720]);
+
+        // The player left full screen.
+        session.note_window(&egui::ViewportInfo {
+            fullscreen: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(session.viewport().fullscreen, Some(false));
+        Ok(())
     }
 
     /// The game of an attended session is told of each press of the close
@@ -3181,7 +3258,12 @@ pub(super) mod tests {
 
     impl UnseenRig<'_, '_> {
         fn drawn(&mut self) -> Vec<egui::ViewportCommand> {
+            self.drawn_in(Default::default())
+        }
+
+        fn drawn_in(&mut self, window: egui::ViewportInfo) -> Vec<egui::ViewportCommand> {
             let input = egui::RawInput {
+                viewports: [(egui::ViewportId::ROOT, window)].into_iter().collect(),
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(320., 180.),
@@ -3219,6 +3301,62 @@ pub(super) mod tests {
             }
             commands
         }
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, draws no scene"]
+    fn the_mouse_is_held_only_in_a_full_screen_with_the_focus() -> Result<()> {
+        let state = |fullscreen, focused, minimized| egui::ViewportInfo {
+            fullscreen,
+            focused,
+            minimized,
+            ..Default::default()
+        };
+        let (yes, no) = (Some(true), Some(false));
+        let played = || state(yes, yes, no);
+        let held = Arc::new(Mutex::new(false));
+        // The last way out is the end of the window itself.
+        for end in ["closing", "error", "device", "window"] {
+            let mouse = held.clone();
+            let (_window, _served) =
+                unseen_session(hud::Source::empty_fixture(), None, [0, 0], |rig| {
+                    let clip = mouse.clone();
+                    // Never the real one: it would take the mouse of the user.
+                    rig.app.hold.clip = Some(Box::new(move |on| *clip.lock().unwrap() = on));
+                    let holds = |rig: &mut UnseenRig, window| {
+                        rig.drawn_in(window);
+                        *mouse.lock().unwrap()
+                    };
+                    assert!(!holds(rig, played()), "nobody plays");
+                    rig.app.session.attended = true;
+                    for window in [
+                        state(yes, no, no),
+                        state(yes, None, no),
+                        state(no, yes, no),
+                        state(None, yes, no),
+                        state(yes, yes, yes),
+                    ] {
+                        assert!(holds(rig, played()));
+                        // winit frees the mouse now and then.
+                        *mouse.lock().unwrap() = false;
+                        assert!(holds(rig, played()));
+                        assert!(!holds(rig, window.clone()), "{window:?}");
+                    }
+                    rig.app.session.input = Some(input::Player::new(Default::default()));
+                    assert!(!holds(rig, played()), "a script has the input");
+                    rig.app.session.input = None;
+                    assert!(holds(rig, played()));
+                    match end {
+                        "closing" => rig.app.session.closing = true,
+                        "error" => rig.app.session.result = Err(anyhow::anyhow!("a script")),
+                        "device" => rig.app.device.lose(),
+                        _ => return,
+                    }
+                    assert!(!holds(rig, played()), "{end}");
+                })?;
+            assert!(!*held.lock().unwrap(), "{end}");
+        }
+        Ok(())
     }
 
     /// Runs `test` and returns the results of the window and of the server.
@@ -3976,6 +4114,48 @@ pub(super) mod tests {
         near(rig.frame(&[(Key::W, false)], false, false), 0., 0.);
         let side = 6. * DT * std::f32::consts::FRAC_1_SQRT_2;
         near(Rig::new(ours).frame(&corner, false, false), side, side);
+    }
+
+    #[test]
+    fn a_walk_covers_the_same_way_at_any_frame_rate() {
+        // The way of a walk right over frames of this length, near the house
+        // and on the map. The first frame after a rest has no time of its own.
+        let way = |frames: u32, seconds: f64, growth: f32| {
+            let ctx = egui::Context::default();
+            let bounds = CameraBoundsV5 {
+                walk: [3.5, 10., growth, 0.015],
+                main: 1,
+                ..Default::default()
+            };
+            let mut camera = LotCamera::facing(Vec3::Z, Vec3::ZERO);
+            let (mut speed, mut from) = (Vec3::ZERO, camera.eye);
+            for frame in 0..=frames {
+                let raw = egui::RawInput {
+                    time: Some(f64::from(frame) * seconds),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(raw, |ui| {
+                    let keys = ([1., 0., 0.], [0.; 2]);
+                    assert!(walk(ui, &mut camera, &mut speed, keys, &bounds, true));
+                });
+                output.textures_delta.clear();
+                if frame == 0 {
+                    from = camera.eye;
+                }
+            }
+            camera.eye.distance(from)
+        };
+        for growth in [1., 50.] {
+            let second = 3.5 * growth;
+            for rate in [10, 30, 120, 144, 240, 2500] {
+                let way = way(rate, 1. / f64::from(rate), growth);
+                let same = (way / second - 1.).abs() < 0.01;
+                assert!(same, "{rate} frames a second: {way} m, not {second}");
+            }
+            // The original drops the rest of a frame longer than half a second.
+            let long = way(1, 2., growth);
+            assert!((long / second - 0.5).abs() < 0.01, "{long}");
+        }
     }
 
     #[test]
