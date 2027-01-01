@@ -2207,6 +2207,10 @@ impl SavedSceneRenderer {
             if let Some(rooms) = lot.set_lights(&lights) {
                 eprintln!("ROOM_LIGHTS lights={} rooms={rooms}", lights.len());
             }
+            let town = created_models::read_lights(sources.lot_lights, 0)?;
+            if let Some(shining) = lot.set_town_lights(&town) {
+                eprintln!("TOWN_LIGHTS lamps={} lights={shining}", town.len());
+            }
         }
         let jet_rate = |guid| {
             let jet = live.map_or_else(Default::default, |(sources, _)| {

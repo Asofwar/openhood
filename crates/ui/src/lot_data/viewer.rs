@@ -2446,7 +2446,7 @@ impl OpenLot {
                 SolverLightmaps::new(job, self.lot_lighting_lowest_level).outdoors(level, center)
             })
             .map_or_else(Vec::new, |(_, lamps)| {
-                outdoor_lamps(&lamps.outdoors().lights, center, true)
+                outdoor_lamps(lamps.outdoors().near(center), center, true)
             });
         let old = self.actor_lamps.remove(&id);
         if lamps.is_empty() {
@@ -2612,6 +2612,15 @@ impl OpenLot {
         let (job, lamps) = (self.lot_lighting.as_mut()?, self.lamps.as_mut()?);
         let vfs = self.assets.vfs();
         lamps.show((lights, self.weather.hour()), job, |key| {
+            installed::room_lights::installed_lights(vfs, key)
+        })
+    }
+
+    /// Lights what stands outdoors with the lamps outside every lot, all of them
+    /// in each call. Returns how many lights they have after a change.
+    pub fn set_town_lights(&mut self, lights: &[LiveLight]) -> Option<usize> {
+        let (lamps, vfs) = (self.lamps.as_mut()?, self.assets.vfs());
+        lamps.show_town(lights, |key| {
             installed::room_lights::installed_lights(vfs, key)
         })
     }

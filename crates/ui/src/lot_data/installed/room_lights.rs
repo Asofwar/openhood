@@ -733,15 +733,40 @@ pub(in crate::lot_data) struct LiveLights {
     /// Game hour of that state.
     hour: f32,
     ground: Vec<GroundLamp>,
+    /// The lamps outside every lot and the dimmers they have.
+    town: Vec<LiveLight>,
+    town_dimmers: BTreeMap<u64, f32>,
     outdoors: OutdoorLights,
 }
 
 /// The lights outdoors, which reach the objects there.
 #[derive(Clone, Debug, Default)]
 pub(in crate::lot_data) struct OutdoorLights {
+    /// Those of the open lot.
     pub lights: Vec<RoomLight>,
+    /// Those outside every lot, by grid cell.
+    pub town: BTreeMap<[i32; 2], Vec<RoomLight>>,
     /// Counts the changes.
     pub change: u64,
+}
+
+impl OutdoorLights {
+    fn cell([x, _, z]: [f32; 3]) -> [i32; 2] {
+        // Metres along a side of a cell.
+        const CELL: f32 = 32.;
+        [x, z].map(|v| (v / CELL).floor() as i32)
+    }
+
+    /// The lights that may reach `center`: a town has too many to try them all
+    /// for each object.
+    pub fn near(&self, center: [f32; 3]) -> impl Iterator<Item = &RoomLight> {
+        let [x, z] = Self::cell(center);
+        let cells = (-1..=1).flat_map(move |dx| {
+            (-1..=1).map(move |dz| [x.saturating_add(dx), z.saturating_add(dz)])
+        });
+        let town = cells.filter_map(|cell| self.town.get(&cell)).flatten();
+        self.lights.iter().chain(town)
+    }
 }
 
 impl LiveLights {
@@ -754,6 +779,8 @@ impl LiveLights {
             shown: None,
             hour: NOON.hour,
             ground: Vec::new(),
+            town: Vec::new(),
+            town_dimmers: BTreeMap::new(),
             outdoors: OutdoorLights::default(),
         }
     }
@@ -791,22 +818,67 @@ impl LiveLights {
         &mut self,
         old: Self,
         job: &mut LotLightingJob,
-        installed: impl FnMut(Tgi) -> Lookup,
+        mut installed: impl FnMut(Tgi) -> Lookup,
     ) {
         self.dimmers = old.dimmers;
         self.shown = old.shown;
         self.hour = old.hour;
         self.outdoors.change = old.outdoors.change + 1;
         if self.shown.is_some() {
-            self.list(job, installed);
+            self.list(job, &mut installed);
         }
+        self.town = old.town;
+        self.town_dimmers = old.town_dimmers;
+        self.list_town(installed);
     }
 
-    fn list(
+    /// Takes the lamps outside every lot. They light only what stands outdoors:
+    /// the ground has their light in the maps of the world. Returns how many
+    /// lights they have, or `None` while nothing changed.
+    pub(in crate::lot_data) fn show_town(
         &mut self,
-        job: &mut LotLightingJob,
+        now: &[LiveLight],
+        installed: impl FnMut(Tgi) -> Lookup,
+    ) -> Option<usize> {
+        if self.town == now {
+            return None;
+        }
+        self.town = now.to_vec();
+        Some(self.list_town(installed))
+    }
+
+    fn list_town(&mut self, installed: impl FnMut(Tgi) -> Lookup) -> usize {
+        let before = std::mem::take(&mut self.town_dimmers);
+        let shown = std::mem::take(&mut self.town);
+        let (placed, dimmers) = self.place_all(&shown, &before, installed);
+        (self.town, self.town_dimmers) = (shown, dimmers);
+        let mut town = BTreeMap::<_, Vec<_>>::new();
+        for object in placed.iter().filter(|object| object.visible) {
+            for entry in &object.lights {
+                let mut light = entry.light;
+                // Which side of a window gives light is a matter of its room.
+                if light.state.on && !matches!(light.shape, LightShape::Window(..)) {
+                    light.state.owner = object.owner;
+                    let cell = OutdoorLights::cell(light.origin());
+                    town.entry(cell).or_default().push(light);
+                }
+            }
+        }
+        if self.outdoors.town != town {
+            self.outdoors.town = town;
+            self.outdoors.change += 1;
+        }
+        self.outdoors.town.values().map(Vec::len).sum()
+    }
+
+    /// The lights of `objects` in the lot frame, and the dimmers they have
+    /// after those of `before`.
+    fn place_all(
+        &mut self,
+        objects: &[LiveLight],
+        before: &BTreeMap<u64, f32>,
         mut installed: impl FnMut(Tgi) -> Lookup,
-    ) -> usize {
+    ) -> (Vec<PlacedLights>, BTreeMap<u64, f32>) {
         let mut installed = |key| {
             let found = installed(key);
             if found == Lookup::Unreadable {
@@ -814,15 +886,14 @@ impl LiveLights {
             }
             found
         };
-        let before = std::mem::take(&mut self.dimmers);
-        let mut placed = Vec::new();
-        for light in self.shown.iter().flatten() {
+        let (mut placed, mut dimmers) = (Vec::new(), BTreeMap::new());
+        for light in objects {
             let Lookup::Found(lite) = lite(&mut self.lites, light.lite, &mut installed) else {
                 continue;
             };
             let applied = before.get(&light.guid).copied().unwrap_or(1.0);
             let dimmer = applied_dimmer(applied, light.dimmer);
-            self.dimmers.insert(light.guid, dimmer);
+            dimmers.insert(light.guid, dimmer);
             let object = LightObject {
                 pose: light.world,
                 dimmer,
@@ -837,6 +908,15 @@ impl LiveLights {
                 &mut BuildReport::default(),
             ));
         }
+        (placed, dimmers)
+    }
+
+    fn list(&mut self, job: &mut LotLightingJob, installed: impl FnMut(Tgi) -> Lookup) -> usize {
+        let before = std::mem::take(&mut self.dimmers);
+        let shown = self.shown.take();
+        let (placed, dimmers) =
+            self.place_all(shown.as_deref().unwrap_or_default(), &before, installed);
+        (self.shown, self.dimmers) = (shown, dimmers);
         self.ground = ground_lamps(&placed);
         let sun = LightingSun {
             hour: self.hour,
@@ -1233,6 +1313,49 @@ mod tests {
             .map(|light| (light.state.owner, light.state.kind))
             .collect();
         assert_eq!(found, [(Some(22), 3), (Some(23), 3), (Some(23), 11)]);
+    }
+
+    #[test]
+    fn lamps_outside_the_lots_light_only_what_stands_outdoors_near_them() {
+        let (mut job, mut lamps) = open_lot();
+        let missing = |_| Lookup::Missing;
+        let home = [live(21, 0.5), live(22, 5.)];
+        lamps.show((&home, 21.), &mut job, missing);
+        job.settle();
+        let (ground, change) = (lamps.ground().to_vec(), lamps.outdoors().change);
+        let owners = |lamps: &LiveLights, x| -> Vec<_> {
+            let near = lamps.outdoors().near([x, 1., 0.]);
+            near.map(|light| light.state.owner.unwrap()).collect()
+        };
+        assert_eq!(owners(&lamps, 40.), [22]);
+
+        let hidden = LiveLight {
+            visible: false,
+            ..live(33, 41.)
+        };
+        // The floor of a street lamp is none of the lot.
+        let bridge = LiveLight {
+            level: 9,
+            ..live(32, -40.)
+        };
+        let town = [live(31, 40.), bridge, hidden, live(34, 400.)];
+        assert_eq!(lamps.show_town(&town, missing), Some(3));
+        assert_eq!(lamps.outdoors().change, change + 1);
+        assert_eq!(owners(&lamps, 40.), [22, 31]);
+        assert_eq!(owners(&lamps, -33.), [22, 32]);
+        assert_eq!(owners(&lamps, 200.), [22]);
+        assert_eq!(lamps.ground(), ground);
+        assert!(job.settled(), "no room takes their light");
+
+        assert_eq!(lamps.show_town(&town, missing), None);
+        assert_eq!(lamps.show((&home, 21.), &mut job, missing), None);
+        assert_eq!(lamps.outdoors().change, change + 1);
+
+        let (mut rebuilt, mut new) = open_lot();
+        new.follow(lamps, &mut rebuilt, missing);
+        assert_eq!(owners(&new, 40.), [22, 31]);
+        assert_eq!(new.show_town(&town[..1], missing), Some(1));
+        assert_eq!(owners(&new, -33.), [22]);
     }
 
     #[test]
