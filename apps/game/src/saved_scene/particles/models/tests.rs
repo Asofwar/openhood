@@ -54,6 +54,7 @@ fn combined_reader_keeps_full_basis_clock_and_only_local_models() -> Result<()> 
         forward: Vec3::Z,
         local_vector: &|v| Vec3::new(v.z, v.y, -v.x),
         light_at: &|_, _| None,
+        glint_at: &|_, _| ([0.; 3], [0.; 3]),
     };
     let frame = Frame::read(
         Reader::V5(mixed),

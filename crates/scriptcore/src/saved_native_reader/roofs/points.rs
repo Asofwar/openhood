@@ -80,6 +80,19 @@ impl Pieces {
             .filter_map(|piece| piece.height(point, self.profiles.as_ref()))
             .fold(0., f32::max)
     }
+
+    /// The roof surface at the point on the highest storey below `shown` that
+    /// has one there.
+    pub(crate) fn below(&self, point: [f32; 2], shown: i32) -> Option<f32> {
+        let top = self.list.iter().map(|piece| piece.level).max()?;
+        (0..shown.min(top + 1)).rev().find_map(|level| {
+            self.list
+                .iter()
+                .filter(|piece| piece.level == level)
+                .filter_map(|piece| piece.height(point, self.profiles.as_ref()))
+                .reduce(f32::max)
+        })
+    }
 }
 
 struct Surfaces {

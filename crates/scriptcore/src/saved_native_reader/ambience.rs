@@ -298,16 +298,16 @@ pub extern "system" fn openhood_ground_in_view_v1(
 /// the wheel and the clearance of the main camera's tuning, and the ground under the eye.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "system" fn openhood_camera_bounds_v2(
+pub extern "system" fn openhood_camera_bounds_v3(
     view: Option<&crate::saved_camera::SavedCameraView>,
-    out: Option<&mut crate::saved_camera::CameraBoundsV2>,
+    out: Option<&mut crate::saved_camera::CameraBoundsV3>,
 ) -> i32 {
     let (Some(view), Some(out)) = (view, out) else {
         return 0;
     };
     let bounds = READERS.read().ok().and_then(|readers| {
         let reader = readers.active.as_ref()?;
-        let mut bounds = crate::saved_camera::CameraBoundsV2::default();
+        let mut bounds = crate::saved_camera::CameraBoundsV3::default();
         let mut clearance = MIN_EYE_HEIGHT;
         if let Some(tuning) = reader.camera_tuning.get(&0) {
             let distance = glam::Vec3::from(view.eye).distance(view.target.into());
@@ -328,6 +328,10 @@ pub extern "system" fn openhood_camera_bounds_v2(
         }
         if let Some(ground) = eye_ground(reader, view) {
             bounds.lowest = ground + clearance;
+        }
+        bounds.roof = super::camera::roof::needed(reader, view);
+        if let Some(spring) = super::camera::roof::spring(reader) {
+            bounds.spring = spring;
         }
         Some(bounds)
     });

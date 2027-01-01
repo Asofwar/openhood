@@ -25,6 +25,9 @@ struct VertexOutput {
 struct AuthoredMaterial {
     bloom_and_tint: vec4<f32>,
     alpha_test: vec4<f32>,
+    // Factor of the diffuse map, and one plus the alpha of the map below which the
+    // surface has holes. Zero for a material without either.
+    diffuse_use: vec4<f32>,
 }
 @group(1) @binding(4) var<uniform> authored_material: AuthoredMaterial;
 @group(1) @binding(6) var material_aux: texture_2d<f32>;
@@ -176,13 +179,22 @@ fn sample_diffuse(input: VertexOutput) -> vec4<f32> {
     return primary;
 }
 
+// The tests for coverage that follow see one or zero where the material has a rule.
+fn authored_color(color: vec4<f32>) -> vec4<f32> {
+    let diffuse_use = authored_material.diffuse_use;
+    if diffuse_use.w == 0.0 { return color; }
+    return vec4(color.rgb * diffuse_use.rgb, select(0.0, 1.0, 1.0 + color.a >= diffuse_use.w));
+}
+
 // An object overlay shares the diffuse UVs. Its alpha interpolates all
 // four channels before the existing lighting and cutout tests.
 fn sample_object_color(input: VertexOutput) -> vec4<f32> {
-    let base = sample_diffuse(input);
+    let base = authored_color(sample_diffuse(input));
     if authored_material.alpha_test.w < 0.0 {
         let layer = textureSample(material_aux, diffuse_sampler, input.uv);
-        return mix(base, layer, layer.a);
+        let color = mix(base, layer, layer.a);
+        // The holes of the material stay under the dirt.
+        return vec4(color.rgb, select(color.a, base.a, authored_material.diffuse_use.w != 0.0));
     }
     return base;
 }

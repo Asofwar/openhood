@@ -884,7 +884,8 @@ fn meteor_shadow(
 
 @fragment
 fn shadow_caster(input: VertexOutput) {
-    if textureSample(diffuse, diffuse_sampler, input.uv).a < input.billboard.y {
+    let color = authored_color(textureSample(diffuse, diffuse_sampler, input.uv));
+    if color.a < input.billboard.y {
         discard;
     }
 }

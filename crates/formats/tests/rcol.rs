@@ -373,6 +373,55 @@ fn a_material_state_can_change_the_shader_of_a_part() {
 }
 
 #[test]
+fn a_material_state_can_change_the_factor_and_the_holes_of_a_part() {
+    const PHONG: u32 = 0xb910_5a6d;
+    const HIGH_DETAIL: u32 = 0x8d34_6bbc;
+    const MEDIUM_DETAIL: u32 = 0xaede_7105;
+    let matd = |shader, color: [f32; 4], threshold: f32| {
+        let mut matd = tagged(b"MATD", &[0x103, 0, shader, 0, 0, 0]);
+        matd.extend(tagged(b"MTNF", &[0, 0, 3, rcol::DIFFUSE_MAP, 4, 4, 64]));
+        push(&mut matd, &[0x637d_aa05, 1, 4, 80, 0xe77a_2b60, 1, 1, 96]);
+        push(&mut matd, &[0x3000_0001, 0, 0, 0]);
+        push(&mut matd, &color.map(f32::to_bits));
+        push(&mut matd, &[threshold.to_bits()]);
+        matd
+    };
+    let uses = |color, cutoff| Some(rcol::DiffuseUse { color, cutoff });
+    let (white, brown) = ([1.; 4], [0.5, 0.25, 0.125, 0.5]);
+    // A plant without holes that wilts, and a state like the default.
+    let plant = states([
+        matd(PHONG, white, 0.),
+        matd(PHONG, brown, 51.),
+        matd(PHONG, white, 0.),
+    ]);
+    let plant = plant.diffuse_uses;
+    assert_eq!(plant.part(0, None), uses([1.; 3], 0.));
+    assert_eq!(plant.part(0, Some(LIT)), uses([0.5, 0.25, 0.125], 0.4));
+    assert_eq!(plant.part(0, Some(2)), uses([1.; 3], 0.));
+    assert_eq!(plant.states.len(), 1);
+    // A building multiplies no alpha, and its medium detail has no holes.
+    let house = states([
+        matd(HIGH_DETAIL, brown, 51.),
+        matd(MEDIUM_DETAIL, brown, 51.),
+        matd(rcol::FULL_BRIGHT_SHADER, brown, 51.),
+    ]);
+    let house = house.diffuse_uses;
+    assert_eq!(house.part(0, None), uses([0.5, 0.25, 0.125], 0.2));
+    assert_eq!(house.part(0, Some(LIT)), uses([0.5, 0.25, 0.125], 0.));
+    assert_eq!(house.part(0, Some(2)), None);
+    // The test starts above 1/255. Nothing is left of a material without alpha.
+    let faint = states([
+        matd(PHONG, white, 1. / 255.),
+        matd(PHONG, white, 1.),
+        matd(PHONG, [1., 1., 1., 0.], 80.),
+    ]);
+    let cutoff = |state| faint.diffuse_uses.part(0, state).unwrap().cutoff;
+    assert_eq!(cutoff(None), 0.);
+    assert_eq!(cutoff(Some(LIT)), 1. / 255.);
+    assert!(cutoff(Some(2)) > 1.);
+}
+
+#[test]
 fn the_windows_of_a_building_glow_in_one_material_state() {
     const HIGH_DETAIL: u32 = 0x8d34_6bbc;
     let matd = |shader, light: f32, selector: [f32; 3]| {
@@ -474,6 +523,9 @@ fn a_blended_part_keeps_the_factors_of_its_material() {
     assert!(glow([0., 0., 0., 1.]).is_empty());
     let alpha = blended(rcol::PHONG_ALPHA_SHADER, diffuse);
     assert_eq!(alpha, [(0, Blend::Alpha)]);
+    // The panes of a building are clear, whatever Diffuse their material names.
+    let pane = blended(rcol::GLASS_FOR_RABBIT_HOLES_SHADER, diffuse);
+    assert!(matches!(pane[..], [(0, pane)] if pane.is_empty()));
     assert_eq!(blended(0xb910_5a6d, diffuse), []);
 }
 
