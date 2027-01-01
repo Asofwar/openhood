@@ -574,6 +574,11 @@ impl Actor {
         self.duration.map(|_| self.key)
     }
 
+    /// Seconds until the end of this round.
+    fn left(&self) -> Option<f32> {
+        Some((self.duration? - self.seconds) / self.speed)
+    }
+
     fn expired(&self) -> bool {
         let remaining = match self.duration {
             Some(end) if self.rounds.on_last() => end - self.seconds,
@@ -692,6 +697,9 @@ struct Track {
     queue: VecDeque<Queued>,
     /// The clips that still show while `current` takes over, oldest first.
     fades: Vec<fade::Fade>,
+    /// Seconds over which `current` dies away to the tracks below, once it
+    /// has begun to.
+    out: Option<f32>,
     // The SACS actor holds only a weak reference. Finishing or replacing
     // a clip releases its own waiter, including same-key replacements.
     sacs: Option<Arc<ActiveClip>>,
@@ -758,6 +766,7 @@ impl Track {
         self.walked = false;
         self.held = None;
         self.ended = None;
+        self.out = None;
         self.current = Some(next);
         self.sacs = ticket;
         if let Some(ticket) = &self.sacs {
@@ -1083,7 +1092,7 @@ impl AnimationTracks {
         }
         let key = actor.contributes();
         let fades = match key {
-            Some(_) => self.leave(priority, turn, &ticket.change),
+            Some(_) => self.leave(priority, turn, &actor, &ticket),
             None => Vec::new(),
         };
         self.replace(priority, Some(actor), key);
@@ -1202,6 +1211,8 @@ impl AnimationTracks {
                     track.fades.push(fade);
                 }
             }
+            let below = self.samples.iter().any(|s| s.priority < priority);
+            track.die_away(priority, below);
             if let Some(current) = &mut track.current {
                 // A clip no package has shows nothing and has no end.
                 let absent = current.duration.is_none() && !track.queue.is_empty();
@@ -1213,7 +1224,8 @@ impl AnimationTracks {
                     let ticket = track.sacs.take();
                     if let Some(actor) = track.current.take() {
                         if track.ended.is_none() {
-                            track.ended = Some(save::Ended::new(&actor, ticket.as_deref()));
+                            let faded = track.out.is_some();
+                            track.ended = Some(save::Ended::new(&actor, ticket.as_deref(), faded));
                         }
                         let events = actor.events.as_ref().filter(|events| events.outlasts);
                         track.held = events.map(|events| Arc::clone(&events.clip));
@@ -1221,6 +1233,7 @@ impl AnimationTracks {
                     }
                 }
             }
+            let emptied = track.emptied();
             // Like the original, a transition runs to its end first.
             if track.current.is_none()
                 && track.fades.is_empty()
@@ -1234,6 +1247,12 @@ impl AnimationTracks {
                 stopped.push(priority);
                 continue;
             }
+            if emptied && below && track.ended.is_none() {
+                if let (Some(next), Some(ticket)) = (&track.current, &track.sacs) {
+                    let nothing = fade::Fade::nothing(next, priority, ticket);
+                    track.fades.extend(nothing);
+                }
+            }
             if !track.fades.is_empty() {
                 let (fired, finished) = (&mut self.playback.fired, &mut self.playback.finished);
                 let (fades, steps) = (&mut track.fades, &mut leaving);
@@ -1241,12 +1260,7 @@ impl AnimationTracks {
                 fade::publish(&track.fades, &mut self.samples, priority);
             }
             let Some(actor) = &mut track.current else {
-                if track
-                    .ended
-                    .as_ref()
-                    .is_some_and(|ended| !ended.holds_pose())
-                    && track.queue.is_empty()
-                {
+                if emptied && track.queue.is_empty() {
                     over.push(priority);
                 }
                 continue;
@@ -1275,13 +1289,19 @@ impl AnimationTracks {
                     self.playback.finished += actor.finish();
                     // Its driver stops waiting, but the save still needs it.
                     let ticket = track.sacs.take();
-                    track.ended = Some(save::Ended::new(actor, ticket.as_deref()));
+                    let faded = track.out.is_some();
+                    track.ended = Some(save::Ended::new(actor, ticket.as_deref(), faded));
                 }
                 if let Some(sample) = Arc::make_mut(&mut self.samples)
                     .iter_mut()
                     .find(|s| s.priority == priority)
                 {
                     sample.seconds = actor.seconds;
+                    if track.fades.is_empty() {
+                        let left = actor.left().unwrap_or(0.);
+                        let weight = track.out.map_or(1., |out| left / out);
+                        sample.weight = weight.clamp(0., 1.);
+                    }
                 }
             }
             steps.extend(way.map(|way| (priority, 1., way)));
@@ -1303,6 +1323,9 @@ impl AnimationTracks {
             for &priority in over {
                 self.stop(priority);
             }
+        } else if self.samples.first().is_some_and(|s| s.weight < 1.) {
+            // The track below a clip that has died away is gone as well.
+            Arc::make_mut(&mut self.samples)[0].weight = 1.;
         }
     }
 }
