@@ -184,6 +184,9 @@ fn reserve(
     if tree {
         super::lot_state::trees::create(reader, guid);
     }
+    if reader.kept_afar.contains(&source) {
+        reader.kept_afar.insert(guid);
+    }
     reader.dynamic.insert(
         guid,
         DynamicObject {

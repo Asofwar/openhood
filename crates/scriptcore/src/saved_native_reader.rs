@@ -456,8 +456,8 @@ pub(crate) struct Reader {
     /// `Prop` definitions already reported as absent from the install.
     #[cfg(native_stubs)]
     absent_props: BTreeSet<Tgi>,
-    /// The saved objects that views of other lots show too: the buildings of
-    /// the town and the plants.
+    /// The objects that views of other lots show too: the buildings of the town
+    /// and the plants, saved or created in play.
     #[cfg(native_stubs)]
     kept_afar: BTreeSet<u64>,
     /// Dynamic objects added to an object manager so far.

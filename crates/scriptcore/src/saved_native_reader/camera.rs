@@ -42,6 +42,8 @@ pub(super) struct ObjectFollow {
     guid: u64,
     pub(in crate::saved_native_reader) offset: [f32; 3],
     closing: bool,
+    /// What a lot under the eye adds to the height of the view.
+    lot: Option<crate::saved_camera::CameraRaise>,
 }
 
 impl ObjectFollow {
@@ -211,6 +213,7 @@ fn begin_follow(guid: u64, offset: [f32; 3], duration: f32) {
             guid,
             offset,
             closing: false,
+            lot: None,
         });
         count_request(reader);
     }
@@ -256,15 +259,15 @@ fn step_follow(reader: &mut Reader, seconds: f32) -> bool {
         return false;
     }
     let sight = std::array::from_fn(|i| camera.eye[i] - centre[i]);
-    let mut target = travel::follow_centre(reader, target, sight);
+    // On stairs a move of its own smooths the height.
+    let stairs = reader.camera_controls.stairs;
+    let seconds = if stairs { f32::INFINITY } else { seconds };
+    let mut target = travel::follow_centre(reader, target, sight, seconds);
     let rest = SavedCameraView {
         eye: std::array::from_fn(|i| target[i] + sight[i]),
         target,
     };
     let held = roof::held(reader);
-    // On stairs a move of its own smooths the height.
-    let stairs = reader.camera_controls.stairs;
-    let seconds = if stairs { f32::INFINITY } else { seconds };
     let raise = roof::go_on(reader, held, &rest, seconds);
     target[1] += raise.height;
     // The height comes from a sum that rounds anew at each step.
@@ -1075,6 +1078,7 @@ pub(super) mod tests {
             guid: 11,
             offset: [0., 1., -2.],
             closing: false,
+            lot: None,
         });
         assert_eq!(target(), [1., 0., 2.]);
         assert!(!update_follow(
