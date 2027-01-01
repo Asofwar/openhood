@@ -3291,10 +3291,7 @@ fn start_sky(world: &oh_dbpf::Package, base: Option<&oh_dbpf::Package>, name: Op
     let moon_day = world_state
         .as_deref()
         .and_then(crate::lunar_cycle::saved_day);
-    let world_mode = world_state
-        .as_deref()
-        .and_then(crate::lunar_cycle::saved_world_mode)
-        .unwrap_or(0);
+    let world_mode = crate::lunar_cycle::starting_world_mode(world_state.as_deref());
     let sky_files = crate::clouds::state_files(world_mode, crate::clouds::world_prefix(name));
     // The world package first, then its installed base and the game's
     // packages; the shared state files lie loose in the installation.

@@ -87,6 +87,30 @@ impl Transition {
     }
 }
 
+/// What a profile has where the file, the section or the key is missing.
+/// Section 1 has values of its own, every other one those of the main section.
+fn builtin(index: i32) -> Lighting {
+    let main = Lighting {
+        sunlight: 1.,
+        ambient: 1.,
+        gamma: [0.4; 3],
+        probe_saturation: 0.4,
+        probe_intensity: 0.5,
+        bloom_threshold: 1.3,
+        bloom_intensity: 1.,
+    };
+    if index != 1 {
+        return main;
+    }
+    Lighting {
+        sunlight: 1.95,
+        ambient: 0.3,
+        gamma: [1.84, 0.4, 0.4],
+        bloom_threshold: 0.,
+        ..main
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Profiles([Option<String>; 3]);
 
@@ -102,14 +126,15 @@ impl Profiles {
         )
     }
 
+    /// `None` for a mode that has no profiles at all.
     pub(super) fn get(&self, mode: u32, index: i32) -> Option<Lighting> {
         let source = match mode {
             crate::weather::DYSTOPIA => 1,
             crate::weather::UTOPIA => 2,
-            4 => 0,
+            crate::weather::ORDINARY_WORLD => 0,
             _ => return None,
         };
-        parse(self.0[source].as_deref()?, index)
+        Some(parse(self.0[source].as_deref().unwrap_or_default(), index))
     }
 }
 
@@ -144,20 +169,19 @@ fn read_ini(
     String::from_utf8(bytes).ok()
 }
 
-fn parse(text: &str, index: i32) -> Option<Lighting> {
+fn parse(text: &str, index: i32) -> Lighting {
     let section = if index > 0 {
         format!("Lighting{index}")
     } else {
         String::from("Lighting")
     };
-    let mut result = Lighting::default();
+    let mut result = builtin(index);
     let mut selected = false;
-    let mut found = false;
     for line in text.trim_start_matches('\u{feff}').lines() {
-        let line = line.split(';').next()?.split("//").next()?.trim();
+        let line = line.split(';').next().unwrap_or_default();
+        let line = line.split("//").next().unwrap_or_default().trim();
         if let Some(name) = line.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
             selected = name.trim().eq_ignore_ascii_case(&section);
-            found |= selected;
         } else if selected {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -182,7 +206,7 @@ fn parse(text: &str, index: i32) -> Option<Lighting> {
             }
         }
     }
-    found.then_some(result)
+    result
 }
 
 #[cfg(test)]
@@ -197,7 +221,25 @@ mod tests {
         assert_eq!(profiles.get(1, 0).unwrap().ambient, 2.);
         assert_eq!(profiles.get(2, 0).unwrap().ambient, 3.);
         assert_eq!(profiles.get(4, 0).unwrap().ambient, 1.);
-        assert!(profiles.get(4, 1).is_none());
+        assert_eq!(profiles.get(4, 1), Some(builtin(1)));
+    }
+
+    #[test]
+    fn a_missing_key_section_or_file_takes_the_builtin_value() {
+        let file = "[Lighting]\nBloomRampThreshold=2\n[Lighting1]\nAmbientProbeScale=0.7";
+        let main = parse(file, 0);
+        assert_eq!((main.bloom_threshold, main.bloom_intensity), (2., 1.));
+        let moon = parse(file, 1);
+        assert_eq!((moon.sunlight, moon.ambient), (1.95, 0.7));
+        assert_eq!(moon.gamma, [1.84, 0.4, 0.4]);
+        assert_eq!(parse(file, 2), builtin(0));
+        for mode in [1, 2, 4] {
+            let none = Profiles::default();
+            let main = none.get(mode, 0).unwrap();
+            assert_eq!((main.bloom_threshold, main.bloom_intensity), (1.3, 1.));
+            let moon = none.get(mode, 1).unwrap();
+            assert_eq!((moon.sunlight, moon.ambient), (1.95, 0.3));
+        }
     }
 
     #[test]
@@ -219,18 +261,18 @@ mod tests {
     #[test]
     fn lighting_sections_and_one_saved_interpolated_value() {
         let file = "[Lighting]\nSunlightScale=2 ; base\n[LIGHTING1]\nSunlightScale=3\nGammaCurveRed=0.8\nGammaCurveBlue=NaN";
-        assert!(parse(file, 2).is_none());
+        assert_eq!(parse(file, 2), builtin(0));
         let mut state = Transition::default();
-        state.set(1, parse(file, 1));
+        state.set(1, Some(parse(file, 1)));
         state.advance(2.5);
         assert_eq!(state.current().sunlight, 2.);
-        assert_eq!(state.current().gamma, [0.8, 0., 0.]);
-        state.set(-1, parse(file, -1));
+        assert_eq!(state.current().gamma, [0.8, 0.4, 0.4]);
+        state.set(-1, Some(parse(file, -1)));
         state.advance(5.);
-        assert_eq!(state.current().gamma, [0.; 3]);
+        assert_eq!(state.current().gamma, [0.4; 3]);
         state.set(-2, None);
         state.advance(5.);
-        assert_eq!(state.current().gamma, [0.8, 0., 0.]);
+        assert_eq!(state.current().gamma, [0.8, 0.4, 0.4]);
         assert_eq!(state.current().sunlight, 2.);
     }
 }

@@ -235,3 +235,58 @@ fn the_scene_learns_what_falls_and_how_hard() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_world_takes_its_own_lighting_profile_when_it_loads() -> Result<()> {
+    let _serial = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mount = SavedNativeReader::mount(
+        NativeObjects::from_saved([])?,
+        [],
+        vec![],
+        42,
+        vec![],
+        Default::default(),
+        None,
+    )?;
+    let instance = crate::saved_native_reader::component_queries::localization_hash(
+        &"LightingCommon".encode_utf16().collect::<Vec<_>>(),
+    );
+    let key = oh_dbpf::Tgi {
+        type_id: 0x1f88_6ead,
+        group: 0,
+        instance,
+    };
+    let world = |ini: &str| -> Result<_> {
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(key, ini.as_bytes(), false)?;
+        Ok(oh_dbpf::Package::from_bytes(writer.finish()?)?)
+    };
+    let main = "[Lighting]\nSunlightScale=1.08\nAmbientProbeScale=0.77\n";
+    let moon = "[Lighting1]\nSunlightScale=1.5\nAmbientProbeScale=0.70\n";
+    // A new game has no saved world state.
+    weather::reset(crate::lunar_cycle::starting_world_mode(None));
+    load_profiles(mount.handle(), &world(&format!("{main}{moon}"))?, None);
+    let settled = || {
+        let mut scales = [0.; 2];
+        update(|reader| {
+            reader.presentation.advance(5.);
+            let light = reader.presentation.lighting.current();
+            scales = [light.sunlight, light.ambient];
+        });
+        scales
+    };
+    assert_eq!(settled(), [1.08, 0.77]);
+    // The full moon of the scripts.
+    lighting(1);
+    assert_eq!(settled(), [1.5, 0.70]);
+    lighting(0);
+    assert_eq!(settled(), [1.08, 0.77]);
+    // A world without a section for the full moon takes the built-in one.
+    load_profiles(mount.handle(), &world(main)?, None);
+    assert_eq!(settled(), [1.08, 0.77]);
+    lighting(1);
+    assert_eq!(settled(), [1.95, 0.30]);
+    Ok(())
+}
