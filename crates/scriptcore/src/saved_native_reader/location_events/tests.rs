@@ -15,8 +15,9 @@ use oh_formats::{
     types,
 };
 use oh_world::native_objects::{
-    appearance::Appearance, NativeGroupFrame, NativeLocation, NativeObjectState, NativeObjects,
-    NativeParent, NativeSpatialComponents, NativeTransform,
+    appearance::{Appearance, ColorMessage},
+    NativeGroupFrame, NativeLocation, NativeObjectState, NativeObjects, NativeParent,
+    NativeSpatialComponents, NativeTransform,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1978,6 +1979,165 @@ fn the_plants_of_the_town_are_in_the_view_of_every_lot() -> anyhow::Result<()> {
         let apart = nodes[1].model.world[3][0] - nodes[0].model.world[3][0];
         assert_eq!(apart, 3.);
     }
+    Ok(())
+}
+
+/// The rows of a town that stands still are not made again, and every change
+/// of an object is in the next frame. Each call of `frame` in a test also
+/// compares its rows with new ones.
+#[test]
+fn a_frame_makes_only_the_rows_that_changed() -> anyhow::Result<()> {
+    const TREES: u64 = 1;
+    const TREE: u64 = 2;
+    const HOUSE: u64 = 3;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = |type_id, instance| Tgi {
+        type_id,
+        group: 0,
+        instance,
+    };
+    let states = [TREES, TREE, HOUSE].map(|guid| {
+        let mut state = object(guid, None);
+        state.group = 0x5555;
+        state.spatial.tree = guid != HOUSE;
+        state.spatial.model = guid == HOUSE;
+        state.catalog = Some(key(types::OBJD, 4));
+        state.visual = Some(key(types::SPT2, 5));
+        state.location = Some(NativeLocation {
+            flags: 2,
+            x: 0.,
+            z: 0.,
+            level: i32::MAX,
+        });
+        state
+    });
+    let lot = |id| SavedLotBinding {
+        id,
+        editable: 1,
+        reserved: 0,
+    };
+    let mounted = SavedNativeReader::mount(
+        NativeObjects::from_saved(states)?,
+        [],
+        Vec::new(),
+        GLOBAL,
+        [LOT, OTHER].map(lot).to_vec(),
+        HashMap::new(),
+        None,
+    )?;
+    let plant = |x: f32| {
+        let mut columns = glam::Mat4::IDENTITY.to_cols_array_2d();
+        columns[3][0] = x;
+        (columns, 1.)
+    };
+    let mut saved = crate::saved_world_objects::tests::recorded(&[])?;
+    saved.guid = TREES;
+    saved.transfer.get_or_insert_with(Default::default).plants = vec![plant(0.5), plant(3.5)];
+    mounted.set_components(&[saved])?;
+    let look = |instance| Appearance {
+        model_source: Some(key(types::MODL, instance)),
+        ..Appearance::from_catalog(true, true)
+    };
+    with(|reader| {
+        for guid in [TREES, TREE, HOUSE] {
+            reader.world.restore_appearance(guid, look(6));
+        }
+    });
+    // The owners in the view and how many of them it made.
+    let view = |lot: u64| {
+        let before = with(|reader| reader.saved_rows.built);
+        let rows = scene_entry::frame(lot).unwrap();
+        let owners: Vec<_> = rows.iter().map(|row| row.model.guid).collect();
+        (owners, with(|reader| reader.saved_rows.built) - before)
+    };
+    let all = vec![TREES, TREES, TREE, HOUSE];
+    assert_eq!(view(LOT), (all.clone(), 3));
+    assert_eq!(view(LOT), (all.clone(), 0), "nothing changed");
+    with(|reader| reader.world.advance_material_blends(0.1));
+    assert_eq!(view(LOT).1, 0, "no message came");
+
+    // A move, of the group too.
+    for guid in [TREES, HOUSE] {
+        with(|reader| reader.world.set_saved_position(guid, [7., 0., 7.]));
+        assert_eq!(view(LOT), (all.clone(), 1));
+    }
+    // The scene hides an object when it takes the message.
+    for (shown, owners) in [(false, vec![TREES, TREES, TREE]), (true, all.clone())] {
+        with(|reader| reader.world.set_object_visible(HOUSE, shown));
+        view(LOT);
+        with(|reader| reader.world.advance_material_blends(0.1));
+        assert_eq!(view(LOT).0, owners);
+        assert_eq!(view(LOT).1, 0);
+    }
+    // A fade takes some frames, and its last steps come without a message.
+    for (from, to, owners) in [
+        (u32::MAX, 0x00FF_FFFF, vec![TREES, TREES, TREE]),
+        (0x00FF_FFFF, u32::MAX, all.clone()),
+    ] {
+        let fade = ColorMessage {
+            start_argb: from,
+            target_argb: to,
+            duration: 0.5,
+            force: true,
+        };
+        with(|reader| reader.world.queue_model_opacity(HOUSE, fade));
+        for _ in 0..8 {
+            with(|reader| reader.world.advance_material_blends(0.1));
+            view(LOT);
+        }
+        assert_eq!(view(LOT), (owners, 0));
+    }
+    // Another model, such as the one of a burnt or dead plant.
+    with(|reader| reader.world.restore_appearance(HOUSE, look(7)));
+    assert_eq!(view(LOT), (all.clone(), 1));
+    with(|reader| {
+        let components = reader.components.entry(TREES).or_default();
+        components.tree = Some(Box::new(Tree::from_group(&PlantGroup {
+            model: key(types::SPT2, 8),
+            object_id_low: 1,
+            instances: Vec::new(),
+        })));
+    });
+    assert_eq!(view(LOT), (all.clone(), 1));
+    // A plant joins the group and leaves it.
+    for (count, owners) in [(3, [&[TREES][..], &all].concat()), (2, all.clone())] {
+        with(|reader| {
+            let components = reader.components.get_mut(&TREES).unwrap();
+            components.transfer.as_mut().unwrap().plants =
+                (0..count).map(|i| plant(i as f32)).collect();
+        });
+        assert_eq!(view(LOT), (owners, 1));
+    }
+    // The player holds it, sells it and takes the sale back.
+    with(|reader| reader.hand.hide(HOUSE));
+    assert_eq!(view(LOT).0, [TREES, TREES, TREE]);
+    lot_state::hand::release();
+    assert_eq!(view(LOT).0, all);
+    with(|reader| reader.tool_history.removed.insert(HOUSE));
+    assert_eq!(view(LOT).0, [TREES, TREES, TREE]);
+    with(|reader| reader.tool_history.removed.remove(&HOUSE));
+    assert_eq!(view(LOT).0, all);
+    // It goes to a lot of its own, which another view does not have.
+    let placed = |lot| SavedPlacedLocation {
+        lot,
+        level: 1,
+        room: Some(2),
+    };
+    with(|reader| reader.locations.insert(HOUSE, placed(LOT)));
+    assert_eq!(view(LOT), (all.clone(), 1));
+    with(|reader| reader.locations.insert(HOUSE, placed(OTHER)));
+    assert_eq!(view(LOT).0, [TREES, TREES, TREE]);
+    assert_eq!(view(OTHER), (all.clone(), 3), "another lot");
+    assert_eq!(view(OTHER), (all, 0));
+    // The group of an object becomes a lot, so it is no part of the town.
+    with(|reader| reader.lot_ids.insert(0x5555));
+    assert_eq!(view(OTHER).0, [HOUSE]);
+    with(|reader| reader.lot_ids.remove(&0x5555));
+    with(|reader| {
+        let handle = reader.world.handle_for_guid(TREE).unwrap();
+        assert!(reader.world.remove_saved_leaf(handle));
+    });
+    assert_eq!(view(OTHER).0, [TREES, TREES, HOUSE]);
     Ok(())
 }
 

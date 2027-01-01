@@ -52,6 +52,13 @@ impl Hand {
         }
     }
 
+    /// Holds the object and shows no preview of it, without a tool.
+    #[cfg(test)]
+    pub(in crate::saved_native_reader) fn hide(&mut self, guid: u64) {
+        self.attach(guid, false);
+        self.hidden = true;
+    }
+
     fn replace(&mut self, old: u64, new: u64) {
         if old != 0 && old == self.owner {
             self.attach(new, self.drop_on_mouse_up);

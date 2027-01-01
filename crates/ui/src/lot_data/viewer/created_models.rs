@@ -11,7 +11,7 @@ use super::{
 };
 
 /// One published Model node. Its transform is in world space, including any parent.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct CreatedModel {
     pub guid: u64,
     pub handle: u32,
@@ -30,46 +30,153 @@ pub struct CreatedModel {
     pub meteor: Option<[f32; 8]>,
 }
 
+/// The created models of the last frame and where they stand on the lot. A
+/// town has thousands that never move, and a row that is the same again keeps
+/// its placement.
+#[derive(Default)]
+pub(super) struct CreatedRows {
+    /// Origin and yaw of the lot, from which the placements follow.
+    lot: (Option<[f32; 3]>, f32),
+    nodes: Vec<CreatedModel>,
+    /// The level of each node and whether it has a placement.
+    shown: Vec<(Option<u32>, bool)>,
+    /// Those of the nodes that have one, in the same order.
+    placements: Vec<CreatedPlacement>,
+    #[cfg(test)]
+    placed: usize,
+}
+
+impl CreatedRows {
+    /// Places the rows that are new or changed. `place` gives nothing for a
+    /// model that cannot be drawn, which is asked about again in each frame.
+    fn follow(
+        &mut self,
+        nodes: &[CreatedModel],
+        lot: (Option<[f32; 3]>, f32),
+        level_of: impl Fn(i32) -> Option<u32>,
+        mut place: impl FnMut(&CreatedModel, u32) -> Result<Option<CreatedPlacement>>,
+    ) -> Result<()> {
+        if self.lot != lot {
+            self.nodes.clear();
+            self.shown.clear();
+            self.placements.clear();
+            self.lot = lot;
+        }
+        #[cfg(test)]
+        let placed = &mut self.placed;
+        let mut place = |node: &CreatedModel, level: Option<u32>| {
+            let Some(level) = level else {
+                return Ok(None);
+            };
+            #[cfg(test)]
+            {
+                *placed += 1;
+            }
+            place(node, level)
+        };
+        // Most rows are on one floor.
+        let mut floor = None;
+        let mut level_of = |node: &CreatedModel| {
+            let known = floor.filter(|&(level, _)| level == node.level);
+            floor
+                .insert(known.unwrap_or_else(|| (node.level, level_of(node.level))))
+                .1
+        };
+        // The first row that needs a place in the list which the last frame
+        // does not have, and the number of placements before it.
+        let (mut first, mut next) = (0, 0);
+        while let (Some(node), Some(old)) = (nodes.get(first), self.nodes.get_mut(first)) {
+            let level = level_of(node);
+            let (old_level, shown) = self.shown[first];
+            if old != node || old_level != level || (!shown && level.is_some()) {
+                if old.guid != node.guid {
+                    break;
+                }
+                let at = place(node, level)?;
+                if at.is_some() != shown {
+                    break;
+                }
+                if let Some(at) = at {
+                    self.placements[next] = at;
+                }
+                (*old, self.shown[first]) = (*node, (level, shown));
+            }
+            next += usize::from(shown);
+            first += 1;
+        }
+        if first == nodes.len() && first == self.nodes.len() {
+            return Ok(());
+        }
+        // Both lists are in the order of the GUIDs.
+        let old_nodes = self.nodes.split_off(first);
+        let old_shown = self.shown.split_off(first);
+        let mut old_placements = self.placements.split_off(next).into_iter();
+        let old = old_nodes.into_iter().zip(old_shown);
+        let old = old.map(|(node, (level, shown))| {
+            let at = shown.then(|| old_placements.next()).flatten();
+            (node, level, at)
+        });
+        let mut old = old.peekable();
+        for node in &nodes[first..] {
+            let level = level_of(node);
+            while old.next_if(|(row, ..)| row.guid < node.guid).is_some() {}
+            let same = old.next_if(|(row, on, at)| row == node && *on == level && at.is_some());
+            let at = match same {
+                Some((.., at)) => at,
+                None => place(node, level)?,
+            };
+            self.nodes.push(*node);
+            self.shown.push((level, at.is_some()));
+            self.placements.extend(at);
+        }
+        Ok(())
+    }
+
+    /// The reflection draws once in many frames, so it gets the placements
+    /// only then.
+    pub(super) fn show_in_probe(&self, probe: &mut LotObjects) -> Result<()> {
+        probe.set_created_models(&self.placements).map(drop)
+    }
+}
+
 impl OpenLot {
-    /// Replace just the live portion of the object and reflection-probe placement lists.
+    /// Replace just the live portion of the object placements. The reflection
+    /// probe takes the same ones when it draws.
     pub fn set_created_models(
         &mut self,
         device: &wgpu::Device,
         nodes: &[CreatedModel],
     ) -> Result<()> {
-        let mut local = Vec::with_capacity(nodes.len());
-        for node in nodes {
-            let Some(level) = self.level_id(node.level) else {
-                continue;
-            };
-            let position = self
-                .particle_position(node.world[3], false)
-                .context("invalid created model world position")?;
-            // The technique's default rotation axis is (1, 1, 1) in world space.
-            let meteor_axis = self.world_vector_to_lot(Vec3::ONE).normalize();
-            match place(
-                node,
-                level,
-                Vec3::from_array(position),
-                -self.probe_yaw,
-                meteor_axis,
-            ) {
-                Ok(placement) => local.push(placement),
+        let mut created = std::mem::take(&mut self.created);
+        let turn = -self.probe_yaw;
+        // The technique's default rotation axis is (1, 1, 1) in world space.
+        let meteor_axis = self.world_vector_to_lot(Vec3::ONE).normalize();
+        let mut failed = Vec::new();
+        created.follow(
+            nodes,
+            (self.world_origin, self.probe_yaw),
+            |level| self.level_id(level),
+            |node, level| {
+                let position = self
+                    .particle_position(node.world[3], false)
+                    .context("invalid created model world position")?;
+                let position = Vec3::from_array(position);
                 // One model the stream cannot draw must not cost the whole frame.
-                Err(error) => {
-                    if self.unplaced_models.insert(node.guid) {
-                        eprintln!("Skipped created model: {error:#}");
-                    }
-                }
+                Ok(place(node, level, position, turn, meteor_axis)
+                    .map_err(|error| failed.push((node.guid, error)))
+                    .ok())
+            },
+        )?;
+        for (guid, error) in failed {
+            if self.unplaced_models.insert(guid) {
+                eprintln!("Skipped created model: {error:#}");
             }
         }
+        self.created = created;
         let vfs = self.assets.vfs();
-        let count = show(&mut self.objects, &local, |product| {
+        let count = show(&mut self.objects, &self.created.placements, |product| {
             openings::wall_contact(vfs, product)
         })?;
-        if let Some(probe) = &mut self.exterior_probe {
-            probe.objects.set_created_models(&local)?;
-        }
         self.object_gpu.reserve_instances(device, count)
     }
 }
@@ -510,6 +617,55 @@ mod tests {
         assert!(instance_pose(stretched, 0., false).is_err());
         assert!(instance_pose(Mat3::from_diagonal(Vec3::new(-1., 1., 1.)), 0., true).is_err());
         assert!(instance_pose(Mat3::ZERO, 0., true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_changed_row_is_placed_again() -> Result<()> {
+        let row = |guid: u64, x: f32| CreatedModel {
+            guid,
+            handle: guid as u32,
+            key: Tgi {
+                type_id: 1,
+                group: 0,
+                instance: 1,
+            },
+            catalog: None,
+            parent: None,
+            world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [x, 0., 0.]],
+            level: 0,
+            in_room: false,
+            allow_hiding: false,
+            meteor: None,
+        };
+        let mut created = CreatedRows::default();
+        let mut follow = |nodes: &[CreatedModel], yaw: f32, floor: u32| -> Result<usize> {
+            let before = created.placed;
+            let put = |node: &CreatedModel, level| {
+                let at = Vec3::from_array(node.world[3]);
+                place(node, level, at, -yaw, Vec3::ONE).map(Some)
+            };
+            created.follow(nodes, (None, yaw), |_| Some(floor), put)?;
+            let fresh: Vec<_> = (nodes.iter())
+                .map(|node| put(node, floor).map(Option::unwrap))
+                .collect::<Result<_>>()?;
+            // Debug, for a placement has no comparison of its own.
+            assert_eq!(format!("{:?}", created.placements), format!("{fresh:?}"));
+            Ok(created.placed - before)
+        };
+        // Two plants of a group have one owner.
+        let town = [row(1, 0.), row(2, 1.), row(2, 2.), row(5, 3.)];
+        assert_eq!(follow(&town, 0., 0)?, 4);
+        assert_eq!(follow(&town, 0., 0)?, 0);
+        let mut moved = town;
+        moved[2].world[3][0] = 9.;
+        assert_eq!(follow(&moved, 0., 0)?, 1);
+        assert_eq!(follow(&town, 0., 0)?, 1);
+        assert_eq!(follow(&town[1..], 0., 0)?, 0, "the first one is gone");
+        let joined = [row(0, 5.), town[1], town[2], row(3, 5.), town[3]];
+        assert_eq!(follow(&joined, 0., 0)?, 2);
+        assert_eq!(follow(&joined, 1., 0)?, 5, "the lot is turned");
+        assert_eq!(follow(&joined, 1., 4)?, 5, "the floors have new numbers");
         Ok(())
     }
 
