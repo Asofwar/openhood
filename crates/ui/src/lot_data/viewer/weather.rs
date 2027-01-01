@@ -221,7 +221,7 @@ impl OpenLot {
             camera = camera.with_sun_color(sun);
         }
         let bloom = self
-            .profile_bloom
+            .bloom()
             .filter(|_| light.bloom_threshold >= 0. && light.bloom_intensity >= 0.);
         if light.gamma.iter().any(|v| *v > 0.) || bloom.is_some() {
             let mut gamma = camera.gamma_curve().map_or(
