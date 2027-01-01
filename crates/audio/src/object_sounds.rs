@@ -269,6 +269,8 @@ impl GainPrimitive {
 
 enum State {
     Reserved,
+    /// Started, while the samples of its event are still being read.
+    Reading,
     CompletionPending,
     Finished,
     Playing(Voice),
@@ -615,6 +617,7 @@ impl ObjectSounds {
                 && matches!(
                     s.state,
                     State::Reserved
+                        | State::Reading
                         | State::Playing(_)
                         | State::Joined
                         | State::Waiting { .. }
@@ -1281,6 +1284,27 @@ impl ObjectSounds {
         true
     }
 
+    /// Mark a reserved sound as started while the samples of its event are
+    /// still being read. It counts as active, and a stop completes it.
+    pub fn await_samples(&mut self, handle: u32) -> bool {
+        self.change(handle, |s| matches!(s, State::Reserved), State::Reading)
+    }
+
+    /// Take a sound back from [`Self::await_samples`], so that it can be
+    /// played. `false` when it was stopped meanwhile.
+    pub fn end_await(&mut self, handle: u32) -> bool {
+        self.change(handle, |s| matches!(s, State::Reading), State::Reserved)
+    }
+
+    fn change(&mut self, handle: u32, from: fn(&State) -> bool, to: State) -> bool {
+        let mut sounds = self.sounds.iter_mut();
+        let Some(sound) = sounds.find(|s| s.handle == handle && from(&s.state)) else {
+            return false;
+        };
+        sound.state = to;
+        true
+    }
+
     /// Submit a play for an event whose resource lookup returned a deletion.
     /// Its ID remains outstanding until the completion or stop arrives.
     pub fn submit_unavailable(&mut self, owner: u64, handle: u32) -> bool {
@@ -1389,15 +1413,15 @@ impl ObjectSounds {
     }
 
     /// Stop at once; a group voice passes to the latest joined instance.
-    /// A script sound not started yet and a voice waiting for the listener
-    /// end too; an object's reserved event stays for its component.
+    /// A script sound not started yet, a voice waiting for the listener and
+    /// one waiting for its samples end too; an object's reserved event stays for its component.
     fn stop_now(&mut self, index: usize) {
         self.sounds[index].stopping = false;
         match self.sounds[index].state {
             State::Reserved if self.sounds[index].owner.is_none() => {
                 self.complete_later(index);
             }
-            State::Waiting { .. } => self.complete_later(index),
+            State::Reading | State::Waiting { .. } => self.complete_later(index),
             State::Playing(_) => {
                 if !self.hand_on(index) {
                     self.complete_later(index);
@@ -1695,7 +1719,7 @@ impl ObjectSounds {
             .sounds
             .iter()
             .filter(|s| s.mix.groups.contains(&group) && !s.stopping)
-            .filter(|s| matches!(s.state, State::Playing(_) | State::Joined))
+            .filter(|s| matches!(s.state, State::Reading | State::Playing(_) | State::Joined))
             .map(|s| s.handle)
             .collect();
         for handle in handles {
