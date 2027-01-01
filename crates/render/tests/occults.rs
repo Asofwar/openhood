@@ -1,13 +1,15 @@
 //! What the skin and eyes of occult Sims look like in the lit scene.
 use anyhow::Result;
+use glam::{Mat4, Vec3};
 use oh_dbpf::Tgi;
 use oh_formats::rcol::{Mesh, MeshPart};
 use oh_render::{
     character_material::{Compositor, Layer, Map, MaterialSlot, Recipe},
     preview::{
-        prepare_mesh, wgpu, CameraView, CascadeSettings, GammaCurve, GpuMesh, OccultSurface,
-        PixelLayout, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight,
-        SceneRenderer, StaticBatch,
+        prepare_mesh, wgpu, CameraView, CascadeSettings, GammaCurve, GpuMaterials, GpuMesh,
+        Influence, OccultSurface, PixelLayout, PortraitProgram, PortraitSurface, PreparedMesh,
+        PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight, SceneRenderer,
+        Skinning, SkinningPipeline, StaticBatch,
     },
 };
 
@@ -28,7 +30,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self> {
-        let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        #[cfg(windows)]
+        {
+            descriptor.backends = wgpu::Backends::DX12;
+        }
+        let gpu = wgpu::Instance::new(descriptor);
         let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
         let preview = PreviewRenderer::new(&device, &queue);
@@ -45,9 +52,25 @@ impl Fixture {
 
     /// A square before the camera, all of which shows one point of its map.
     fn actor(&self, uv: [f32; 2], base: [u8; 4], over: [u8; 4], skin: bool) -> Result<GpuMesh> {
+        let (mesh, materials, images) = self.parts(uv, [0., 0., 1.], &paint(base), over, skin)?;
+        let mut mesh = self
+            .preview
+            .upload(&self.device, &mesh, &materials, &images)?;
+        mesh.set_sim(&[], &[]);
+        Ok(mesh)
+    }
+
+    fn parts(
+        &self,
+        uv: [f32; 2],
+        normal: [f32; 3],
+        base: &PreparedTexture,
+        over: [u8; 4],
+        skin: bool,
+    ) -> Result<(PreparedMesh, GpuMaterials, Vec<Option<usize>>)> {
         let mesh = Mesh {
             positions: vec![[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]],
-            normals: vec![[0., 0., 1.]; 4],
+            normals: vec![normal; 4],
             uvs: vec![uv; 4],
             indices: vec![0, 1, 2, 0, 2, 3],
             parts: vec![MeshPart {
@@ -71,7 +94,7 @@ impl Fixture {
         };
         let recipe = Recipe {
             slot,
-            base: &paint(base),
+            base,
             layers: &[Layer {
                 image: Some(&paint(over)),
                 mask: None,
@@ -88,11 +111,36 @@ impl Fixture {
         let (materials, images) =
             self.preview
                 .bind_character_colors(&self.device, &[map.into()], &[slot])?;
-        let mut mesh =
-            self.preview
-                .upload(&self.device, &prepare_mesh(&mesh)?, &materials, &images)?;
-        mesh.set_sim(&[], &[]);
-        Ok(mesh)
+        Ok((prepare_mesh(&mesh)?, materials, images))
+    }
+
+    /// What a program of a portrait writes for the middle of a part.
+    fn portrait(
+        &self,
+        mesh: &mut GpuMesh,
+        pose: Option<&Skinning>,
+        surface: PortraitSurface,
+        words: &[u32],
+    ) -> Result<[u8; 4]> {
+        let target = RenderTarget::new(&self.device, [1; 2]);
+        let view = front()?;
+        let mut data = b"PSHD".to_vec();
+        data.extend((words.len() as u32 * 4 + 8).to_le_bytes());
+        for word in [&[0xffff_0200], words, &[0xffff]].concat() {
+            data.extend(word.to_le_bytes());
+        }
+        let mut program = PortraitProgram::parse(&data, surface).expect("a short program");
+        let [x, y, z] = view.eye();
+        program.eye = [x, y, z, 1.];
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.preview
+            .set_portrait_effect(&self.device, mesh, 0, &program, None)?;
+        let models = [(&*mesh, pose)];
+        self.preview
+            .draw_group_portrait(&self.device, &self.queue, &target, &models, &view)?;
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "{error:?}");
+        self.read(target.color.texture())
     }
 
     /// The middle of the picture in stored colors.
@@ -340,5 +388,92 @@ fn the_eyes_of_an_alien_are_black() -> Result<()> {
         mesh.set_occult(&[(0, OccultSurface::BlackEyes)], None);
         assert_eq!(fixture.draw(&front()?, &mesh)?[..3], [0.; 3]);
     }
+    Ok(())
+}
+
+/// Writes one register as the color.
+fn shown(register: u32) -> [u32; 3] {
+    [0x0200_0001, 0x800f_0800, register]
+}
+
+/// Writes a color as it is.
+fn constant([x, y, z]: [f32; 3]) -> Vec<u32> {
+    let value = [x, y, z, 1.].map(f32::to_bits);
+    [&[0x0500_0051, 0xa00f_0000], &value[..], &shown(0xa0e4_0000)].concat()
+}
+
+/// Samples the picture of the part at a texture register.
+fn sampled(place: u32, register: u32) -> Vec<u32> {
+    let sample = [0x0300_0042, 0x800f_0000, 0xb0e4_0000 | place, 0xa0e4_0800];
+    [&sample[..], &shown(register)].concat()
+}
+
+fn assert_close(actual: [u8; 4], expected: [u8; 4]) {
+    let close = (0..4).all(|i| actual[i].abs_diff(expected[i]) <= 2);
+    assert!(close, "{actual:?} {expected:?}");
+}
+
+/// The eyes name their places on the map of the whole Sim but show the picture
+/// of the face, and shine to where the posed head looks.
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn the_eyes_of_a_portrait_find_the_iris_and_look_ahead() -> Result<()> {
+    const EYES: PortraitSurface = PortraitSurface::Eyes;
+    let fixture = Fixture::new()?;
+    // The quarter of the face with the iris is skin, the rest is cloth.
+    let mut face = paint(CLOTH);
+    face.size = [16; 2];
+    face.row_pitch = 64;
+    face.data = (0..256)
+        .flat_map(|i| if i % 16 < 8 && i >= 128 { SKIN } else { CLOTH })
+        .collect();
+    let normal = Vec3::new(-0.6, 0., 0.8);
+    let (mesh, materials, images) = fixture.parts(IRIS, normal.into(), &face, CLEAR, false)?;
+    let pipeline = SkinningPipeline::new(&fixture.device)?;
+    let (mut mesh, skin) = pipeline.upload(
+        &fixture.device,
+        &fixture.preview,
+        &mesh,
+        (&materials, &images),
+        &[Influence::new([0; 4], [1., 0., 0., 0.], 1)?; 4],
+        1,
+    )?;
+    let turn = Mat4::from_rotation_y(0.5);
+    pipeline.dispatch(&fixture.device, &fixture.queue, &skin, &[turn])?;
+    let mut shows = |words: &[u32]| fixture.portrait(&mut mesh, Some(&skin), EYES, words);
+    let place = shows(&shown(0xb0e4_0000))?;
+    assert_close(place, shows(&constant([0.5215, 0.455, 0.]))?);
+    let forward = turn.transform_vector3(Vec3::Z);
+    let leaning = 0.6 * forward + 0.4 * turn.transform_vector3(normal);
+    let mirrored = (2. * forward.dot(leaning) * forward - leaning).normalize();
+    let gaze = shows(&shown(0xb0e4_0006))?;
+    assert_close(gaze, shows(&constant(mirrored.into()))?);
+    let picture = shows(&sampled(0, 0x80e4_0000))?;
+    let mut plain = fixture.actor(IRIS, SKIN, CLEAR, false)?;
+    let expected = fixture.portrait(&mut plain, None, EYES, &sampled(0, 0x80e4_0000))?;
+    assert_close(picture, expected);
+    Ok(())
+}
+
+/// The program of the skin asks the picture for what covers it.
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn the_skin_of_a_portrait_knows_what_covers_it() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let covered = |over, skin| -> Result<[[u8; 4]; 2]> {
+        let mut mesh = fixture.actor([0.5; 2], SKIN, over, skin)?;
+        let mut shows =
+            |words: &[u32]| fixture.portrait(&mut mesh, None, PortraitSurface::Skin, words);
+        // The alpha of the sample, then its color.
+        Ok([
+            shows(&sampled(1, 0x80ff_0000))?,
+            shows(&sampled(1, 0x80e4_0000))?,
+        ])
+    };
+    let [bare, color] = covered(CLEAR, true)?;
+    assert_eq!(bare, [0, 0, 0, 255]);
+    assert_eq!(covered(CLOTH, true)?[0], [255; 4]);
+    // A map that does not know its skin keeps the alpha and the color it had.
+    assert_eq!(covered(CLEAR, false)?, [[255; 4], color]);
     Ok(())
 }

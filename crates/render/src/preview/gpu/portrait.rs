@@ -145,14 +145,30 @@ impl PortraitProgram {
     }
 }
 
+/// The inputs of one part with a surface of its own.
+pub(super) struct Effect {
+    pub(super) binding: BindGroup,
+    surface: u32,
+}
+
 pub(super) struct Pipeline {
-    pub(super) render: RenderPipeline,
+    render: RenderPipeline,
+    /// Eyes also take the vertices before the pose, which tell where they look.
+    eyes: RenderPipeline,
     parameters: BindGroupLayout,
     probe: std::sync::OnceLock<TextureView>,
     unused_cube: TextureView,
 }
 
 impl Pipeline {
+    pub(super) fn of(&self, effect: &Effect) -> &RenderPipeline {
+        if effect.surface == PortraitSurface::Eyes as u32 {
+            &self.eyes
+        } else {
+            &self.render
+        }
+    }
+
     fn new(device: &Device, renderer: &PreviewRenderer) -> Self {
         let parameters = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("Portrait surface inputs"),
@@ -204,20 +220,27 @@ impl Pipeline {
                 concat!(
                     include_str!("../preview.wgsl"),
                     "\n",
+                    include_str!("eyes.wgsl"),
+                    "\n",
                     include_str!("portrait.wgsl")
                 )
                 .into(),
             ),
         });
-        let render = pipeline(
-            &SampledDevice::single(device),
-            &layout,
-            &shader,
-            PrimitiveTopology::TriangleList,
-            "portrait_surface",
-            false,
-            ColorWrites::ALL,
-        );
+        let with_vertices = |entry, layouts: &[_]| {
+            vertex_pipeline(
+                &SampledDevice::single(device),
+                &layout,
+                &shader,
+                PrimitiveTopology::TriangleList,
+                (entry, layouts),
+                "portrait_surface",
+                ColorWrites::ALL,
+            )
+        };
+        let render = with_vertices(vertex_entry(false), &vertex_layouts(false));
+        let eyes = OccultSurface::BrightEyes;
+        let eyes = with_vertices(eyes.entries().1, &eyes.vertex_layouts());
         // Non-probe materials share the layout without triggering a VFS read.
         let unused_cube = cube_texture_view(&device.create_texture(&TextureDescriptor {
             label: Some("Unused portrait cube"),
@@ -235,6 +258,7 @@ impl Pipeline {
         }));
         Self {
             render,
+            eyes,
             parameters,
             probe: Default::default(),
             unused_cube,
@@ -279,9 +303,19 @@ impl PreviewRenderer {
         } else {
             &pipeline.unused_cube
         };
+        let mut program = *program;
+        let surface = program.header[1];
+        let garment = mesh.part_images[part]
+            .filter(|_| surface == PortraitSurface::Skin as u32)
+            .and_then(|index| mesh.materials.composed.get(index)?.garment())
+            .map(|garment| garment.create_view(&Default::default()));
+        if surface == PortraitSurface::Skin as u32 {
+            // Tells the shader whether the pattern is what covers the skin.
+            program.noise = [f32::from(garment.is_some()), 0., 0., 0.];
+        }
         let buffer = device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("Portrait registers"),
-            contents: bytemuck::bytes_of(program),
+            contents: bytemuck::bytes_of(&program),
             usage: BufferUsages::UNIFORM,
         });
         let binding = device.create_bind_group(&BindGroupDescriptor {
@@ -295,7 +329,9 @@ impl PreviewRenderer {
                 BindGroupEntry {
                     binding: 1,
                     resource: BindingResource::TextureView(
-                        noise.map_or(&self.neutral_view, |image| &image.view),
+                        (garment.as_ref())
+                            .or(noise.map(|image| &image.view))
+                            .unwrap_or(&self.neutral_view),
                     ),
                 },
                 BindGroupEntry {
@@ -305,7 +341,7 @@ impl PreviewRenderer {
             ],
         });
         mesh.portrait.resize_with(mesh.draws.len(), || None);
-        mesh.portrait[part] = Some(binding);
+        mesh.portrait[part] = Some(Effect { binding, surface });
         Ok(())
     }
 }
