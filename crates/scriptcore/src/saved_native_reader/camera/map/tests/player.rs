@@ -457,6 +457,118 @@ fn the_window_hears_which_travel_gives_way_to_the_player() {
     });
 }
 
+#[test]
+fn a_key_during_a_travel_takes_its_part_and_the_target_goes_on() {
+    use crate::saved_camera::CAMERA_TRAVELS;
+    let target = [30., 0., 0.];
+    let plain = || camera::travel::request(None, target, 1., true);
+    let placed = || camera::travel::request(Some([30., 4., 9.]), target, 1., true);
+    let curved = || {
+        plain();
+        lerp(5., -30., 60., 1.);
+    };
+    // The distance and the angles at the end, after a key held for 0.3 s.
+    let after = |ask: &dyn Fn(), key: u32| {
+        start();
+        ask();
+        camera::motion::set(key, 1);
+        for _ in 0..3 {
+            frame(0.1);
+        }
+        camera::motion::set(key, 0);
+        assert_eq!(seen().travel, CAMERA_TRAVELS);
+        tick();
+        assert_near(game().target, target, 1e-3);
+        let angles = transition::orientation(game(), target).unwrap();
+        (transition::separation(game().eye, target), angles)
+    };
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-2;
+    mounted(|| {
+        let (distance, still) = after(&plain, 0);
+        assert!(near(distance, 8.));
+        let (distance, [pitch, yaw]) = after(&plain, YAW_RIGHT);
+        assert!(near(distance, 8.) && near(pitch, still[0]), "{distance}");
+        let turned = game().eye[0] - target[0];
+        assert!((turned / 8.).abs() > 0.43, "{turned}, {yaw}");
+        let (distance, angles) = after(&plain, ZOOM_IN);
+        assert!(distance < 7.5, "{distance}");
+        assert!((0..2).all(|i| near(angles[i], still[i])), "{angles:?}");
+
+        after(&placed, YAW_RIGHT);
+        assert!(transition::separation(game().eye, [30., 4., 9.]) > 1.);
+
+        let (_, scripted) = after(&curved, 0);
+        let (distance, [_, yaw]) = after(&curved, YAW_RIGHT);
+        assert!(near(distance, 5.) && !near(yaw, scripted[1]), "{distance}");
+        let (distance, angles) = after(&curved, ZOOM_IN);
+        assert!(!near(distance, 5.), "{distance}");
+        assert!((0..2).all(|i| near(angles[i], scripted[i])), "{angles:?}");
+
+        // A locked camera goes where the scripts send it.
+        start();
+        placed();
+        reader(|r| r.camera_controls.locked = true);
+        camera::motion::set(YAW_RIGHT, 1);
+        tick();
+        camera::motion::set(YAW_RIGHT, 0);
+        reader(|r| r.camera_controls.locked = false);
+        assert_near(game().eye, [30., 4., 9.], 1e-3);
+    });
+}
+
+#[test]
+fn a_key_during_a_travel_goes_on_from_the_view_the_player_sees() {
+    mounted(|| {
+        start();
+        let target = [30., 0., 0.];
+        camera::travel::request(None, target, 1., true);
+        frame(0.1);
+        // The player has turned the camera in the window to the side.
+        let [x, y, z] = game().target;
+        show([x - 8., y, z], [x, y, z]);
+        let before = requests();
+        camera::motion::set(ZOOM_IN, 1);
+        frame(0.1);
+        camera::motion::set(ZOOM_IN, 0);
+        assert_ne!(requests(), before, "the window yields");
+        tick();
+        assert_near(game().target, target, 1e-3);
+        let eye = game().eye;
+        assert!(eye[0] < 29. && eye[0] > 22.5, "{eye:?}");
+        assert_near([0., eye[1], eye[2]], [0.; 3], 1e-2);
+    });
+}
+
+/// Above the horizon the sight line has a target of its own, which must not
+/// move the place the travel goes to.
+#[test]
+fn a_look_at_the_sky_during_the_move_to_a_followed_object_keeps_its_centre() -> anyhow::Result<()> {
+    beside_an_object(|| {
+        const PITCH_UP: u32 = 16;
+        camera::enable_object_follow(11, [0.; 3]);
+        camera::motion::set(PITCH_UP, 1);
+        let orbit = || {
+            reader(|r| {
+                let view = r.applied_camera.unwrap();
+                (view, r.camera_transition.centre(view))
+            })
+        };
+        for step in 0..30 {
+            if step == 3 {
+                camera::motion::set(PITCH_UP, 0);
+            }
+            frame(0.1);
+            // The centre stays on the straight way to the object.
+            let (_, [x, y, z]) = orbit();
+            assert_near([x, y, z], [x, x * 2. / 7., x / 7.], 1e-2);
+        }
+        let (view, centre) = orbit();
+        assert!(view.target[1] - centre[1] > 0.1, "{view:?}");
+        assert_near(centre, [7., 2., 1.], 1e-2);
+        assert!((transition::separation(view.eye, centre) - 8.).abs() < 1e-2);
+    })
+}
+
 /// The scripts ask for the move to a Sim and then for the follow of it.
 #[test]
 fn a_follow_begins_with_a_move_that_goes_along_with_a_walking_object() -> anyhow::Result<()> {

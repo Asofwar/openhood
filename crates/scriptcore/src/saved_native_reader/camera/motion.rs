@@ -32,20 +32,28 @@ impl Motion {
         self.rate
     }
 
+    fn axis(&self, positive: u32, negative: u32) -> f32 {
+        f32::from(u8::from(self.flags & positive != 0))
+            - f32::from(u8::from(self.flags & negative != 0))
+    }
+
+    /// Whether the player turns and zooms now. A view that only rolls on after
+    /// an input does not count.
+    fn fresh(&self, delta: [f32; 2]) -> [bool; 2] {
+        let turns = self.axis(16, 32) != 0. || self.axis(8, 4) != 0. || delta != [0.; 2];
+        [turns, self.axis(1, 2) != 0.]
+    }
+
     fn input(&mut self, t: &[f32], dt: f32, [x, y]: [f32; 2], flips: [bool; 2]) -> [f32; 3] {
-        let axis = |positive: u32, negative: u32| {
-            f32::from(u8::from(self.flags & positive != 0))
-                - f32::from(u8::from(self.flags & negative != 0))
-        };
-        let mut pitch = axis(16, 32) * t[30] - y * t[26] / dt;
-        let mut yaw = axis(8, 4) * t[38] + x * t[34] / dt;
+        let mut pitch = self.axis(16, 32) * t[30] - y * t[26] / dt;
+        let mut yaw = self.axis(8, 4) * t[38] + x * t[34] / dt;
         if flips[0] {
             pitch = -pitch;
         }
         if flips[1] {
             yaw = -yaw;
         }
-        let zoom = axis(1, 2);
+        let zoom = self.axis(1, 2);
         if pitch == 0.
             && yaw == 0.
             && self.rate[0] * self.rate[0] + self.rate[1] * self.rate[1] > 0.01
@@ -141,11 +149,19 @@ pub(super) fn advance(reader: &mut Reader, dt: f32, delta: [f32; 2]) -> (bool, O
     if state.locked || dt <= 0. || !dt.is_finite() || idle {
         return (false, None);
     }
+    let fresh = motion.fresh(delta);
     let left = super::take_player_view(reader);
-    (left, turn(reader, dt, delta))
+    // The way to or from the map does not give way to the player.
+    let travels = reader.camera_travel.is_some() && !reader.camera_transition.changes_mode();
+    if travels && fresh != [false; 2] {
+        super::take_player_orbit(reader);
+    }
+    let taken = travels.then_some(fresh);
+    (left, turn(reader, dt, delta, taken))
 }
 
-fn turn(reader: &mut Reader, dt: f32, delta: [f32; 2]) -> Option<bool> {
+/// `taken` tells during a travel whether the player turns and zooms now.
+fn turn(reader: &mut Reader, dt: f32, delta: [f32; 2], taken: Option<[bool; 2]>) -> Option<bool> {
     let tuning = reader.camera_tuning.get(&0)?;
     let t = tuning.values.as_slice();
     if t.len() != 95
@@ -179,9 +195,18 @@ fn turn(reader: &mut Reader, dt: f32, delta: [f32; 2]) -> Option<bool> {
     let at_limit = |d: f32| (d - t[51]).abs() <= 0.01;
     let changed = (at_limit(zoom) != at_limit(current)).then_some(at_limit(zoom));
     let mut next = reader.camera_transition;
-    let pose = next.input(view, tuning, zoom, [pitch * dt, yaw * dt])?;
+    let pose = next.input(view, tuning, zoom, [pitch * dt, yaw * dt], taken)?;
     if apply_pose(reader, pose.eye, pose.target) {
         reader.camera_transition = next;
+        // A view that rolls on does not take the eye from the scripts.
+        if let Some((travel, _)) = reader
+            .camera_travel
+            .as_mut()
+            .zip(taken)
+            .filter(|(travel, fresh)| !travel.carries_eye() || *fresh != [false; 2])
+        {
+            travel.keep_orbit(pose, next.centre(pose));
+        }
         changed
     } else {
         None
