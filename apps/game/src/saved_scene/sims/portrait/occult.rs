@@ -1,7 +1,9 @@
 //! Apply the prepared appearance to this draw only. The model's GEOM
 //! shader distinguishes skin, eyes and cutout hair sharing a diffuse map.
 use super::*;
-use oh_render::preview::{prepare_texture, GhostSurface, PortraitProgram, PortraitSurface};
+use oh_render::preview::{
+    prepare_texture, GhostSurface, HeadLights, PortraitProgram, PortraitSurface,
+};
 use oh_scriptcore::thumbnail_frame::ghost;
 use oh_ui::lot_data::installed::portrait_lights;
 
@@ -16,6 +18,8 @@ enum Change {
     Genie,
     Werewolf,
     Alien,
+    /// No occult state: the base programs of a studio.
+    Living,
 }
 
 fn change(state: u32) -> Option<Change> {
@@ -60,26 +64,55 @@ fn surface(change: Change, shader: u32) -> Option<PortraitSurface> {
     None
 }
 
-/// What a part looks like in a picture, or nothing for its own material.
-/// A `warm` light tints the skin that no occult state replaces.
-fn look(change: Option<Change>, warm: bool, shader: u32) -> Option<PortraitSurface> {
-    let skin = || {
-        ["SimSkin", "SimSkinThumbnail", "SimRobot"]
-            .iter()
-            .any(|name| name_hash(name) == shader)
-    };
-    match change {
-        Some(Change::Ghost) => surface(Change::Ghost, shader),
-        _ => change
-            .and_then(|change| surface(change, shader))
-            .or_else(|| (warm && skin()).then_some(PortraitSurface::WarmSkin)),
+/// How a picture lights the parts that no occult state replaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Light {
+    /// The white light of the world.
+    Plain,
+    /// The same light with the warm tint of a studio on bare skin.
+    Warm,
+    /// The colored lights of the profile on skin, clothes and eyes. The
+    /// program of the skin holds the warm tint itself.
+    Studio,
+}
+
+/// What a part looks like in a picture and whose program draws it, or nothing
+/// for its own material.
+fn look(change: Option<Change>, light: Light, shader: u32) -> Option<(PortraitSurface, Change)> {
+    let is = |names: &[&str]| names.iter().any(|name| name_hash(name) == shader);
+    if let Some(change) = change {
+        let own = surface(change, shader).map(|kind| (kind, change));
+        if own.is_some() || change == Change::Ghost {
+            return own;
+        }
     }
+    let skin = is(&["SimSkin", "SimSkinThumbnail", "SimRobot"]);
+    let kind = match light {
+        Light::Warm if skin => PortraitSurface::WarmSkin,
+        Light::Studio if skin => PortraitSurface::Skin,
+        Light::Studio if is(&["SimEyes"]) => PortraitSurface::Eyes,
+        _ => return None,
+    };
+    Some((kind, Change::Living))
+}
+
+fn profile_lights(vfs: &Vfs, profile: &str) -> Result<HeadLights> {
+    match portrait_lights(vfs, profile)? {
+        Some(lights) => Ok(lights),
+        None => portrait_lights(vfs, "ThumbnailSim")?.context("missing portrait illumination"),
+    }
+}
+
+/// The lights of a studio, once the programs that they shine on are there.
+fn studio_lights(vfs: &Vfs, profile: &str) -> Result<HeadLights> {
+    programs::get(PortraitSurface::Skin, Change::Living)?;
+    programs::get(PortraitSurface::Eyes, Change::Living)?;
+    profile_lights(vfs, profile)
 }
 
 pub(super) struct Style<'a> {
     pub state: u32,
-    /// Whether the light of the picture warms the skin.
-    pub warm: bool,
+    pub light: Light,
     pub shaders: &'a [u32],
 }
 
@@ -87,7 +120,7 @@ impl<'a> Style<'a> {
     pub(super) fn ghost(kind: u16, shaders: &'a [u32]) -> Self {
         Self {
             state: u32::from(kind) | 1 << 16,
-            warm: true,
+            light: Light::Warm,
             shaders,
         }
     }
@@ -102,22 +135,22 @@ impl<'a> Style<'a> {
         preview: &PreviewRenderer,
     ) -> Result<()> {
         let change = change(self.state);
-        for (part, &shader) in self.shaders.iter().enumerate() {
-            if look(change, self.warm, shader) == Some(PortraitSurface::WarmSkin) {
-                let program = PortraitProgram::warm_skin();
-                preview.set_portrait_effect(gpu.0, mesh, part, &program, None)?;
+        let mut light = self.light;
+        let mut lights = None;
+        if light == Light::Studio && change != Some(Change::Ghost) {
+            match studio_lights(vfs, profile) {
+                Ok(studio) => lights = Some(studio),
+                // A living Sim has a picture without the files of the studio too.
+                Err(error) => {
+                    eprintln!("A portrait keeps the plain light: {error:#}");
+                    light = Light::Warm;
+                }
             }
         }
-        let Some(change) = change else {
-            return Ok(());
-        };
-        let lights = match portrait_lights(vfs, profile)? {
-            Some(lights) => lights,
-            None => {
-                portrait_lights(vfs, "ThumbnailSim")?.context("missing portrait illumination")?
-            }
-        };
-        let ghost = if change == Change::Ghost {
+        if lights.is_none() && change.is_some() {
+            lights = Some(profile_lights(vfs, profile)?);
+        }
+        let ghost = if change == Some(Change::Ghost) {
             Some(ghost::material(self.state as u16)?)
         } else {
             None
@@ -125,9 +158,15 @@ impl<'a> Style<'a> {
         let mut pattern = None;
         let [x, y, z] = view.eye();
         for (part, &shader) in self.shaders.iter().enumerate() {
-            let Some(kind) = surface(change, shader) else {
+            let Some((kind, change)) = look(change, light, shader) else {
                 continue;
             };
+            if kind == PortraitSurface::WarmSkin {
+                let program = PortraitProgram::warm_skin();
+                preview.set_portrait_effect(gpu.0, mesh, part, &program, None)?;
+                continue;
+            }
+            let lights = lights.as_ref().context("missing portrait illumination")?;
             let mut program = programs::get(kind, change)?;
             if program.uses_probe() {
                 preview.prepare_portrait_probe(gpu.0, gpu.1, || {
@@ -198,7 +237,10 @@ mod tests {
     #[test]
     fn only_skin_without_a_program_of_its_own_turns_warm() {
         use PortraitSurface::*;
-        let look = |change, warm, name| super::look(change, warm, name_hash(name));
+        let look = |change, warm, name| {
+            let light = if warm { Light::Warm } else { Light::Plain };
+            super::look(change, light, name_hash(name)).map(|(kind, _)| kind)
+        };
         for change in [None, Some(Change::Werewolf), Some(Change::Alien)] {
             for name in ["SimSkin", "SimSkinThumbnail", "SimRobot"] {
                 assert_eq!(look(change, true, name), Some(WarmSkin));
@@ -213,8 +255,27 @@ mod tests {
     }
 
     #[test]
+    fn a_studio_lights_skin_clothes_and_eyes_once() {
+        use PortraitSurface::*;
+        let look = |change, name| super::look(change, Light::Studio, name_hash(name));
+        for change in [None, Some(Change::Werewolf), Some(Change::Alien)] {
+            for name in ["SimSkin", "SimSkinThumbnail", "SimRobot"] {
+                assert_eq!(look(change, name), Some((Skin, Change::Living)));
+            }
+            assert_eq!(look(change, "SimHair"), None);
+            let whose = change.unwrap_or(Change::Living);
+            assert_eq!(look(change, "SimEyes"), Some((Eyes, whose)));
+        }
+        let vampire = Change::Vampire;
+        assert_eq!(look(Some(vampire), "SimSkin"), Some((Skin, vampire)));
+        let ghost = Change::Ghost;
+        assert_eq!(look(Some(ghost), "SimSkin"), Some((Ghost, ghost)));
+    }
+
+    #[test]
     fn only_the_glasses_of_a_ghost_change() {
-        let glass = |change| look(Some(change), true, name_hash("SimGlass"));
+        let glass =
+            |change| look(Some(change), Light::Warm, name_hash("SimGlass")).map(|(kind, _)| kind);
         for change in [
             Change::Vampire,
             Change::Genie,
