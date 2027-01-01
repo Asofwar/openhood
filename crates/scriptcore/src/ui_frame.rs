@@ -27,7 +27,7 @@ pub struct UiControlV1 {
 }
 /// Drain at most one coalesced request on the window thread.
 pub type TakeUiControlV1 = extern "system" fn() -> UiControlV1;
-/// The full screen mode the window starts with. Width zero means a window.
+/// The mode the window starts with. Width zero means the ordinary window.
 pub type StartDisplayV1 = extern "system" fn() -> UiControlV1;
 pub const START_DISPLAY_SYMBOL_V1: &[u8] = b"oh_start_display_v1\0";
 

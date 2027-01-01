@@ -51,6 +51,8 @@ mod event;
 mod follow;
 mod hold;
 mod input;
+#[cfg(any(windows, test))]
+mod place;
 mod save;
 mod speed;
 mod step;
@@ -1047,13 +1049,16 @@ impl LiveWindow {
         surface.lock().attach_camera(self.manual, target);
         let (link, server) = step::pair();
         let kept = speed::KeptSpeed::new(self.keep_speed);
+        let start = self.source.start;
+        let size = (start.width != 0).then_some([start.width, start.height]);
         let session = Session {
             recording,
             input: self.input.map(input::Player::new),
             attended: self.attended && target.is_none(),
             worker: self.worker,
             placement: self.placement,
-            full_screen: self.source.start,
+            full_screen: size.filter(|_| start.fullscreen != 0),
+            window_size: size.filter(|_| start.fullscreen == 0),
             ..Session::new(self.surface, link, target)
         };
         let (gpu, source) = (self.gpu, self.source);
@@ -1196,6 +1201,8 @@ struct Session {
     /// The full screen size of the profile or of the last script request, for
     /// this window and the one that follows it.
     full_screen: Option<[u32; 2]>,
+    /// The client size in pixels that the profile gives the first window.
+    window_size: Option<[u32; 2]>,
     /// How many windows ended in a panic of egui's renderer.
     panics: u64,
     /// The last finished step ran while nobody saw the window.
@@ -1224,6 +1231,7 @@ impl Session {
             close_heard: false,
             placement: None,
             full_screen: None,
+            window_size: None,
             panics: 0,
             returning: false,
         }
@@ -1485,6 +1493,10 @@ impl Session {
                 #[cfg(windows)]
                 {
                     app.hold.clip = cc.winit_window().cloned().map(hold::on_monitor_of);
+                    app.hud.place = cc.winit_window().cloned().map(place::in_work_area);
+                    if let (Some(place), Some(size)) = (&app.hud.place, app.session.first_size()) {
+                        place(size);
+                    }
                 }
                 app.redraw = cc.winit_window().cloned().map(|window| {
                     let redraw: Box<dyn Fn()> = Box::new(move || window.request_redraw());
@@ -1507,8 +1519,16 @@ impl Session {
         hud
     }
 
+    /// The size of the profile, for a window that follows no other one.
+    #[cfg(any(windows, test))]
+    fn first_size(&self) -> Option<[u32; 2]> {
+        self.window_size.filter(|_| self.placement.is_none())
+    }
+
     fn viewport(&self) -> egui::ViewportBuilder {
-        let window = egui::ViewportBuilder::default().with_inner_size([1280., 720.]);
+        let [width, height] = self.window_size.unwrap_or([1280, 720]);
+        let window =
+            egui::ViewportBuilder::default().with_inner_size([width as f32, height as f32]);
         let chosen = self.full_screen.is_some();
         let Some(last) = &self.placement else {
             return if chosen {
@@ -2145,6 +2165,29 @@ pub(super) mod tests {
         });
         assert_eq!(session.viewport().fullscreen, Some(false));
         Ok(())
+    }
+
+    /// Only the first window takes the size of the profile, and none of them
+    /// is full screen.
+    #[test]
+    fn a_window_starts_with_the_size_of_the_profile_or_at_the_last_place() {
+        let (link, _server) = step::pair();
+        let mut session = Session::new(Surface::new(7, no_display), link, None);
+        assert_eq!(session.first_size(), None);
+        let size = |session: &Session| session.viewport().inner_size;
+        assert_eq!(size(&session), Some(egui::vec2(1280., 720.)));
+        session.window_size = Some([1280, 800]);
+        assert_eq!(size(&session), Some(egui::vec2(1280., 800.)));
+        assert_eq!(session.first_size(), Some([1280, 800]));
+        assert_ne!(session.viewport().fullscreen, Some(true));
+        let place = egui::Rect::from_min_size(egui::pos2(60., 5.), egui::vec2(900., 700.));
+        session.note_window(&egui::ViewportInfo {
+            outer_rect: Some(place),
+            inner_rect: Some(place),
+            ..Default::default()
+        });
+        assert_eq!(session.first_size(), None);
+        assert_eq!(size(&session), Some(place.size()));
     }
 
     /// The game of an attended session is told of each press of the close

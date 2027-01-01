@@ -298,7 +298,15 @@ setOption TreeQuality 4
         };
         let full = session == "full";
         let start = super::super::oh_start_display_v1();
-        assert_eq!((start.width != 0, start.fullscreen != 0), (full, full));
+        let script = session == "script";
+        assert_eq!(
+            (start.width != 0, start.fullscreen != 0),
+            (!script, full),
+            "{session}"
+        );
+        if script {
+            return Ok(());
+        }
         let file = directory().expect("a scratch folder").join("Options.ini");
         let display = || -> anyhow::Result<Vec<String>> {
             let text = fs::read_to_string(&file)?;
@@ -330,11 +338,15 @@ setOption TreeQuality 4
             root.path().join("Options.ini"),
             "[options]\nresolution = 1024 768 0\nfullscreen = 0\n",
         )?;
-        for session in ["window", "full"] {
+        for session in ["script", "window", "full"] {
             let run = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "--nocapture"])
                 .arg("device_config::profile::tests::a_session_changes_the_display_mode")
                 .env(DISPLAY_SESSION, session)
+                .env(
+                    "OPENHOOD_LIVE_INPUT",
+                    if session == "script" { "input.txt" } else { "" },
+                )
                 .env("OPENHOOD_GAME_DIR", root.path())
                 .env("OPENHOOD_USER_DIR", root.path())
                 .env("OPENHOOD_BOOT_SCRATCH", root.path().join("scratch"))

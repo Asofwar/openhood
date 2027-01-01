@@ -42,8 +42,8 @@ use geometry::{tint, Plane};
 pub(super) struct Source {
     resize: ResizeUiV1,
     control: Option<oh_scriptcore::ui_frame::TakeUiControlV1>,
-    /// The full screen size the first window starts with, or a window.
-    pub(super) start: Option<[u32; 2]>,
+    /// The mode the first window starts with. Width zero is the ordinary window.
+    pub(super) start: oh_scriptcore::ui_frame::UiControlV1,
     quits: Option<oh_scriptcore::ui_frame::UiQuitRequestedV1>,
     windows: VisitUiFrameV1,
     font: Option<VisitUiFontV1>,
@@ -81,9 +81,7 @@ impl Source {
                         oh_scriptcore::ui_frame::START_DISPLAY_SYMBOL_V1,
                     )
                     .ok()
-                    .map(|start| start())
-                    .filter(|mode| mode.width != 0 && mode.fullscreen != 0)
-                    .map(|mode| [mode.width, mode.height]),
+                    .map_or_else(Default::default, |start| start()),
                 quits: Some(
                     *library
                         .get::<oh_scriptcore::ui_frame::UiQuitRequestedV1>(
@@ -235,7 +233,7 @@ impl Source {
         Self {
             resize,
             control: None,
-            start: None,
+            start: Default::default(),
             quits: None,
             windows,
             font: None,
@@ -308,6 +306,8 @@ pub(super) struct Layer {
     source: Source,
     /// The size the game draws in full screen, `None` in a window.
     pub(super) fullscreen_extent: Option<[u32; 2]>,
+    /// Gives the window a client size in pixels and a place for it.
+    pub(super) place: Option<Box<dyn Fn([u32; 2])>>,
     portraits: portraits::Cache,
     heads: heads::Textures,
     textures: HashMap<(Key, Key), Texture>,
@@ -357,6 +357,10 @@ impl Layer {
         {
             self.fullscreen_extent =
                 (control.fullscreen != 0).then_some([control.width, control.height]);
+            if let Some(place) = self.place.as_ref().filter(|_| control.fullscreen == 0) {
+                place([control.width, control.height]);
+                return false;
+            }
             let size = egui::vec2(control.width as f32, control.height as f32)
                 / ui.ctx().pixels_per_point();
             ui.ctx()
@@ -406,6 +410,7 @@ impl Layer {
         Self {
             source,
             fullscreen_extent: None,
+            place: None,
             portraits: Default::default(),
             heads: Default::default(),
             textures: HashMap::new(),
