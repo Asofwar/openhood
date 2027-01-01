@@ -54,6 +54,10 @@ pub(super) enum Models {
     /// for it beyond [`TRIES`].
     Unlit,
     Loading,
+    /// Nothing is being read, but the frame lacked objects, mostly because the
+    /// memory had no room. They may never come, so a photo waits for them no
+    /// longer than its tries.
+    Waiting,
     Settled,
 }
 
@@ -64,7 +68,7 @@ impl Models {
             Self::Opening => u32::MAX,
             Self::Unknown => WAIT_FRAMES,
             Self::Unlit | Self::Loading => LOAD_FRAMES,
-            Self::Settled => TRIES,
+            Self::Waiting | Self::Settled => TRIES,
         }
     }
 
@@ -72,7 +76,7 @@ impl Models {
     fn patience(self) -> u32 {
         match self {
             Self::Opening | Self::Unlit => self.limit(),
-            Self::Loading => TRIES,
+            Self::Loading | Self::Waiting => TRIES,
             Self::Unknown | Self::Settled => 0,
         }
     }
@@ -557,6 +561,33 @@ mod tests {
         }
         let last = waiting.after_frame(5, Models::Unlit, |_| true);
         assert_eq!(replies(&last.capture), ['b']);
+    }
+
+    #[test]
+    fn a_photo_waits_its_tries_for_objects_without_memory() {
+        let mut waiting = Waiting::default();
+        // Room was found: the photo is taken at once.
+        assert!(waiting.offer(on_lot(5, 7), 'a', false).is_none());
+        let released = waiting.after_frame(5, Models::Waiting, |_| true);
+        assert!(released.capture.is_empty());
+        let released = waiting.after_frame(5, Models::Settled, |_| true);
+        assert_eq!(replies(&released.capture), ['a']);
+        // No room in time: it is taken without them, or expires without a subject.
+        for ready in [true, false] {
+            assert!(waiting.offer(on_lot(5, 7), 'b', false).is_none());
+            for _ in 1..TRIES {
+                let released = waiting.after_frame(5, Models::Waiting, |_| ready);
+                assert!(released.capture.is_empty() && released.expired.is_empty());
+            }
+            let last = waiting.after_frame(5, Models::Waiting, |_| ready);
+            let (taken, none) = if ready {
+                (last.capture, last.expired)
+            } else {
+                (last.expired, last.capture)
+            };
+            assert_eq!(replies(&taken), ['b']);
+            assert!(none.is_empty());
+        }
     }
 
     #[test]

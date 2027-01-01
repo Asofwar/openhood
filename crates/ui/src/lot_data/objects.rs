@@ -538,6 +538,11 @@ struct ImageRequest {
 }
 
 impl ObjectFrame {
+    /// Kinds of plants in view whose texture found no room in the memory.
+    pub(super) fn plants_without_memory(&self) -> usize {
+        self.plants.waiting_for_memory
+    }
+
     pub(super) fn omitted_reflections(&self) -> impl Iterator<Item = u32> + '_ {
         self.groups
             .iter()
