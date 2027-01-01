@@ -267,6 +267,7 @@ impl OpenLot {
             }
             probe.requested_at = None;
             probe.capture = None;
+            probe.wait = None;
         }
         probe
             .clock

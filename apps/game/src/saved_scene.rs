@@ -1508,6 +1508,20 @@ fn end_photo_waits(
     }
 }
 
+/// What the last frame of a lot outside the window lacks for a photo.
+fn photo_models(unlit: bool, pending_nodes: u32, status: &LotFrameStatus) -> photo_queue::Models {
+    if unlit {
+        photo_queue::Models::Unlit
+    } else if pending_nodes != 0 || status.pending_resources != 0 {
+        photo_queue::Models::Loading
+    } else if status.waiting_for_memory != 0 || status.loading != 0 {
+        // A load that the memory has just refused still counts as loading here.
+        photo_queue::Models::Waiting
+    } else {
+        photo_queue::Models::Settled
+    }
+}
+
 /// Lots drawn off screen for memory photos only.
 struct PhotoLots<'a> {
     renderer: &'a mut Option<std::result::Result<SavedSceneRenderer, String>>,
@@ -1536,13 +1550,8 @@ impl photo_queue::OtherLot for PhotoLots<'_> {
             .lots
             .get(&lot)
             .map(|(_, lot, _)| lot.lot_lighting_readiness());
-        Ok(if light == Some(Status::Pending) {
-            photo_queue::Models::Unlit
-        } else if frame.pending_nodes == 0 && frame.status.pending_resources == 0 {
-            photo_queue::Models::Settled
-        } else {
-            photo_queue::Models::Loading
-        })
+        let unlit = light == Some(Status::Pending);
+        Ok(photo_models(unlit, frame.pending_nodes, &frame.status))
     }
 
     fn subject(&self, lot: u64, subjects: &[u64]) -> photo_queue::Arrival {
@@ -2584,6 +2593,35 @@ static INSTALLED_SCENE_TEST: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_photo_lot_with_objects_without_memory_is_not_settled() {
+        use photo_queue::Models;
+        let waiting = LotFrameStatus {
+            waiting_for_memory: 1,
+            ..Default::default()
+        };
+        let loading = LotFrameStatus {
+            pending_resources: 1,
+            waiting_for_memory: 1,
+            ..Default::default()
+        };
+        assert_eq!(photo_models(false, 0, &waiting), Models::Waiting);
+        assert_eq!(photo_models(false, 0, &loading), Models::Loading);
+        let refused_since = LotFrameStatus {
+            loading: 1,
+            ..Default::default()
+        };
+        assert_eq!(photo_models(false, 0, &refused_since), Models::Waiting);
+        assert_eq!(photo_models(false, OBJECT, &waiting), Models::Loading);
+        assert_eq!(photo_models(true, 0, &waiting), Models::Unlit);
+        // A missing model never comes: nothing waits for it.
+        let missing = LotFrameStatus {
+            detail_load_failures: 1,
+            ..Default::default()
+        };
+        assert_eq!(photo_models(false, 0, &missing), Models::Settled);
+    }
 
     #[test]
     fn the_saved_texture_quality_selects_the_detail_of_the_active_lot() -> Result<()> {
