@@ -34,6 +34,15 @@ impl State {
         self.lighting.advance(seconds);
     }
 
+    fn select_lighting(&mut self, mode: u32, index: i32) {
+        let known = matches!(
+            mode,
+            weather::DYSTOPIA | weather::UTOPIA | weather::ORDINARY_WORLD
+        );
+        let profile = known.then(|| self.profiles.get(mode, index).unwrap_or_default());
+        self.lighting.set(index, profile);
+    }
+
     fn use_shell(&self, id: u64, active: Option<u64>, force: bool) -> bool {
         !force && self.imposter && !(self.high_map_detail && active == Some(id))
     }
@@ -157,20 +166,12 @@ pub(crate) fn visual_override(mode: u32) {
 
 pub(crate) fn lighting(index: i32) {
     let mode = weather::with(|w| w.world_mode());
-    update(|reader| {
-        let profile = matches!(mode, weather::DYSTOPIA | weather::UTOPIA | 4).then(|| {
-            reader
-                .presentation
-                .profiles
-                .get(mode, index)
-                .unwrap_or_default()
-        });
-        reader.presentation.lighting.set(index, profile);
-    });
+    update(|reader| reader.presentation.select_lighting(mode, index));
 }
 
 /// Saved worlds usually omit the shared lighting INIs. Resolve the base
-/// world once while it is mounted, outside the reader lock.
+/// world once while it is mounted, outside the reader lock. The world's own
+/// profile applies from here on, before any script selects one.
 pub(crate) fn load_profiles(
     handle: u32,
     world: &oh_dbpf::Package,
@@ -178,9 +179,11 @@ pub(crate) fn load_profiles(
 ) {
     let profiles = lighting::Profiles::load(world, base);
     let strobe_default = lighting::strobe_default().unwrap_or_default();
+    let mode = weather::with(|w| w.world_mode());
     update(|reader| {
         if reader.handle == handle {
             reader.presentation.profiles = profiles;
+            reader.presentation.select_lighting(mode, 0);
             reader.presentation.strobe_default = strobe_default;
         }
     });

@@ -62,10 +62,11 @@ pub(crate) const DEFAULTS: [f32; SETTINGS] = {
     values
 };
 
-/// World mode of an Into the Future world: 1 dystopia, 2 utopia, 4 the
-/// third mode; 0 for ordinary worlds.
+/// World mode: 1 and 2 are the dystopia and the utopia of Into the Future,
+/// 4 is every world whose look no save and no script has changed.
 pub(crate) const DYSTOPIA: u32 = 1;
 pub(crate) const UTOPIA: u32 = 2;
+pub(crate) const ORDINARY_WORLD: u32 = 4;
 
 /// The weather the engine holds.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,7 +82,7 @@ impl Default for Settings {
         Self {
             values: DEFAULTS,
             changed: false,
-            world_mode: 0,
+            world_mode: ORDINARY_WORLD,
         }
     }
 }

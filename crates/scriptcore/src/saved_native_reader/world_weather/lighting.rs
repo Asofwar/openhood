@@ -106,7 +106,7 @@ impl Profiles {
         let source = match mode {
             crate::weather::DYSTOPIA => 1,
             crate::weather::UTOPIA => 2,
-            4 => 0,
+            crate::weather::ORDINARY_WORLD => 0,
             _ => return None,
         };
         parse(self.0[source].as_deref()?, index)
