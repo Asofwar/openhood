@@ -21,6 +21,11 @@ namespace OpenHood.Compat
             internal Slot(Kind kind) { Kind = kind; }
         }
 
+        // Guards `known`. A build below it takes the lock of SavedTaskLayout, never the reverse.
+        private static readonly object sync = new object();
+        private static readonly Dictionary<MethodDefinition, MintLayout> known =
+            new Dictionary<MethodDefinition, MintLayout>();
+
         private readonly MethodDefinition method;
         private readonly Dictionary<int, int> starts = new Dictionary<int, int>();
         private readonly Dictionary<int, int> operations = new Dictionary<int, int>();
@@ -47,6 +52,36 @@ namespace OpenHood.Compat
 
         /// <summary>Constructs that the model could only estimate, in instruction order.</summary>
         public IList<string> Approximations { get { return approximations; } }
+
+        /// <summary>
+        /// Gets the layout of a method with a CIL body, built at the first request. A save asks for
+        /// the same few methods once per frame of every task.
+        /// </summary>
+        public static MintLayout Of(MethodDefinition method)
+        {
+            if (method == null)
+                return Build(method);
+            lock (sync)
+            {
+                MintLayout layout;
+                if (!known.TryGetValue(method, out layout))
+                {
+                    layout = Build(method);
+                    known.Add(method, layout);
+                }
+                return layout;
+            }
+        }
+
+        /// <summary>
+        /// Drops the kept layouts. One built before an image was registered may have treated a
+        /// method of that image as unresolved.
+        /// </summary>
+        internal static void Forget()
+        {
+            lock (sync)
+                known.Clear();
+        }
 
         /// <summary>Builds the layout of a method with a CIL body.</summary>
         public static MintLayout Build(MethodDefinition method)
