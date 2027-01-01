@@ -2,7 +2,9 @@ use std::{fs, path::Path};
 
 use anyhow::{ensure, Context, Result};
 
+mod saved;
 mod shadows;
+pub use saved::{device_defaults, device_folder, saved_options};
 pub use shadows::{active_lot_objects_high_lod, one_lot_camera_speed};
 
 fn read_graphics_rules<T>(
