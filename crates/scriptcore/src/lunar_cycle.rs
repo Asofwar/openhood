@@ -216,10 +216,6 @@ pub(crate) const WORLD_STATE_KEY: oh_dbpf::Tgi = oh_dbpf::Tgi {
     instance: 1,
 };
 
-/// The mode of a world whose look no script has changed.
-#[cfg(any(native_stubs, test))]
-const ORDINARY_WORLD: u32 = 4;
-
 /// The world state record of this moment: the cycle day and the world's mode.
 #[cfg(native_stubs)]
 pub(crate) fn state_record() -> Vec<u8> {
@@ -227,10 +223,14 @@ pub(crate) fn state_record() -> Vec<u8> {
     record(with(|moon| moon.day), mode)
 }
 
-/// `mode` is 0 when neither a save nor a script has named one.
+/// `mode` is 0 when a script has named the invalid one.
 #[cfg(any(native_stubs, test))]
 fn record(day: u32, mode: u32) -> Vec<u8> {
-    let mode = if mode == 0 { ORDINARY_WORLD } else { mode };
+    let mode = if mode == 0 {
+        crate::weather::ORDINARY_WORLD
+    } else {
+        mode
+    };
     [4, day, mode].map(u32::to_le_bytes).concat()
 }
 
@@ -253,6 +253,15 @@ pub(crate) fn saved_world_mode(bytes: &[u8]) -> Option<u32> {
         return None;
     }
     Some(u32::from_le_bytes(*bytes.get(8..)?.first_chunk()?))
+}
+
+/// The mode a world starts in. A world without a saved mode is an ordinary
+/// one, and so is one that saved the invalid mode 0.
+pub(crate) fn starting_world_mode(state: Option<&[u8]>) -> u32 {
+    state
+        .and_then(saved_world_mode)
+        .filter(|&mode| mode != 0)
+        .unwrap_or(crate::weather::ORDINARY_WORLD)
 }
 
 #[cfg(test)]
@@ -365,6 +374,15 @@ mod tests {
             Some(2)
         );
         assert_eq!(saved_world_mode(&[4, 0, 0, 0, 5, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn a_world_without_a_saved_mode_starts_as_an_ordinary_one() {
+        assert_eq!(starting_world_mode(None), 4);
+        assert_eq!(starting_world_mode(Some(&[3, 0, 0, 0, 5, 0, 0, 0])), 4);
+        let state = |mode: u8| [4, 0, 0, 0, 5, 0, 0, 0, mode, 0, 0, 0];
+        assert_eq!(starting_world_mode(Some(&state(0))), 4);
+        assert_eq!(starting_world_mode(Some(&state(1))), 1);
     }
 
     #[test]
