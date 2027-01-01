@@ -22,8 +22,8 @@ use oh_render::preview::{CameraView, RenderTarget};
 use oh_scriptcore::{
     lot_focus::{LiveViewV1, ShownLevel, WallMode},
     saved_camera::{
-        CameraBoundsV3, CameraRaise, GetCameraBoundsV3, ManualCameraView, ScreenCameraPlanes,
-        SetManualCameraV3, WalkCameraV1, CAMERA_STAYS, CAMERA_TRAVELS, GET_CAMERA_BOUNDS_SYMBOL_V3,
+        CameraBoundsV4, CameraRaise, GetCameraBoundsV4, ManualCameraView, ScreenCameraPlanes,
+        SetManualCameraV3, WalkCameraV1, CAMERA_STAYS, CAMERA_TRAVELS, GET_CAMERA_BOUNDS_SYMBOL_V4,
         SET_MANUAL_CAMERA_SYMBOL_V3, WALK_CAMERA_SYMBOL_V1,
     },
 };
@@ -124,7 +124,7 @@ impl Surface {
 /// Only the interactive window may replace the current controller view.
 pub(super) struct ManualCamera {
     setter: SetManualCameraV3,
-    bounds: GetCameraBoundsV3,
+    bounds: GetCameraBoundsV4,
     walk: WalkCameraV1,
     last: Option<ManualCameraView>,
     // Keep the setter mapped until the window has released its last view.
@@ -137,7 +137,7 @@ impl ManualCamera {
         let setter = *unsafe { library.get::<SetManualCameraV3>(SET_MANUAL_CAMERA_SYMBOL_V3) }
             .context("find the live screen camera setter")?;
         // SAFETY: as above.
-        let bounds = *unsafe { library.get::<GetCameraBoundsV3>(GET_CAMERA_BOUNDS_SYMBOL_V3) }
+        let bounds = *unsafe { library.get::<GetCameraBoundsV4>(GET_CAMERA_BOUNDS_SYMBOL_V4) }
             .context("find the bounds of the camera")?;
         // SAFETY: as above.
         let walk = *unsafe { library.get::<WalkCameraV1>(WALK_CAMERA_SYMBOL_V1) }
@@ -211,7 +211,7 @@ pub(super) struct Viewport {
     /// The player changed the distance since then.
     zoomed: bool,
     /// The bounds of the camera at the last frame of the simulation.
-    bounds: CameraBoundsV3,
+    bounds: CameraBoundsV4,
     /// How far the ground raised the last view above `camera`.
     lift: f32,
     /// How far a shown roof did. A walk does not take this height along.
@@ -408,6 +408,8 @@ impl Viewport {
             if let Some(manual) = self.manual.as_mut().filter(|_| publish) {
                 manual.publish(None)?;
             }
+            // The edge of the screen must not move the hidden view of the lot.
+            self.bounds.edge = [0.; 2];
             return Ok((
                 target,
                 cas_camera(lot, cas, target.size)?,
@@ -491,7 +493,7 @@ impl Viewport {
         };
         let world = lot.camera_world_pose(&camera);
         if let Some((manual, (eye, target))) = self.manual.as_ref().filter(|_| publish).zip(world) {
-            let mut bounds = CameraBoundsV3::default();
+            let mut bounds = CameraBoundsV4::default();
             let pose = SavedCameraView { eye, target };
             if (manual.bounds)(Some(&pose), Some(&mut bounds)) == 1 {
                 self.bounds = bounds;
@@ -612,9 +614,12 @@ impl Viewport {
         if ui.memory(|memory| memory.focused()).is_none() {
             response.request_focus();
         }
-        if let Some(camera) = self.camera.as_mut().filter(|_| !hud_drag) {
+        if let Some(camera) = self.camera.as_mut() {
             let eye = camera.eye;
-            if lot_camera_input(ui, response, camera) {
+            let by_key = !hud_drag && lot_camera_input(ui, response, camera);
+            // As in the original, the interface at the edge does not stop it.
+            let by_edge = edge_scroll(ui, response.rect, camera, self.bounds.edge);
+            if by_key || by_edge {
                 // A walk goes on from where the player sees the camera, and
                 // away from a Sim that the scripts follow.
                 let ground = std::mem::take(&mut self.lift);
@@ -624,10 +629,12 @@ impl Viewport {
                     (manual.walk)();
                 }
             }
-            self.turned |= response.dragged() && response.drag_delta() != egui::Vec2::ZERO;
-            self.zoomed |=
-                response.hovered() && ui.input(|input| input.smooth_scroll_delta.y != 0.);
-            if response.dragged() || camera.eye != eye {
+            let dragged = !hud_drag && response.dragged();
+            self.turned |= dragged && response.drag_delta() != egui::Vec2::ZERO;
+            self.zoomed |= !hud_drag
+                && response.hovered()
+                && ui.input(|input| input.smooth_scroll_delta.y != 0.);
+            if dragged || camera.eye != eye {
                 self.free_camera = true;
                 self.view_revision += 1;
             }
@@ -684,6 +691,44 @@ impl Viewport {
             input.events.iter().filter_map(speed).collect()
         })
     }
+}
+
+/// Walks while the mouse rests at the edge of a full screen: the two outer
+/// pixels at the left and top and the last one at the right and bottom, as in
+/// the original. `speeds` are in metres a second, alone and with Shift.
+fn edge_scroll(
+    ui: &egui::Ui,
+    screen: egui::Rect,
+    camera: &mut LotCamera,
+    [alone, shift]: [f32; 2],
+) -> bool {
+    let (right, forward, meters) = ui.input(|input| {
+        // The original does not ask for the focus, but it also keeps the mouse
+        // inside its window.
+        let on = alone > 0. && input.focused && input.viewport().fullscreen == Some(true);
+        let Some(mouse) = input.pointer.latest_pos().filter(|_| on) else {
+            return (0., 0., 0.);
+        };
+        let scale = input.pixels_per_point();
+        let axis = |mouse: f32, size: f32| {
+            let (pixel, last) = ((mouse * scale).round(), (size * scale).round() - 1.);
+            f32::from(pixel == last) - f32::from(pixel.abs() <= 1.)
+        };
+        let at = mouse - screen.min;
+        let speed = if input.modifiers.shift { shift } else { alone };
+        (
+            axis(at.x, screen.width()),
+            -axis(at.y, screen.height()),
+            input.stable_dt.clamp(1. / 120., 0.055) * speed,
+        )
+    });
+    if right == 0. && forward == 0. {
+        return false;
+    }
+    // Each side adds its own speed, so a corner is faster.
+    camera.walk(right, 0., forward, meters * right.hypot(forward));
+    ui.ctx().request_repaint();
+    true
 }
 
 /// The building view for the game's wall mode and shown level, and whether
@@ -2290,7 +2335,7 @@ pub(super) mod tests {
         static PUBLISHED: Mutex<Vec<Option<ManualCameraView>>> = Mutex::new(Vec::new());
         extern "system" fn no_bounds(
             _: Option<&SavedCameraView>,
-            _: Option<&mut CameraBoundsV3>,
+            _: Option<&mut CameraBoundsV4>,
         ) -> i32 {
             0
         }
@@ -3539,7 +3584,7 @@ pub(super) mod tests {
         }
         extern "system" fn bounds(
             _: Option<&SavedCameraView>,
-            _: Option<&mut CameraBoundsV3>,
+            _: Option<&mut CameraBoundsV4>,
         ) -> i32 {
             0
         }
@@ -3566,6 +3611,153 @@ pub(super) mod tests {
         ] {
             command(&mut viewport, key);
             assert_eq!(WALKS.get(), walks, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn the_mouse_at_the_edge_of_a_full_screen_walks() {
+        thread_local!(static WALKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        unsafe extern "C" fn accept(_: *const ManualCameraView) -> i32 {
+            1
+        }
+        extern "system" fn bounds(
+            _: Option<&SavedCameraView>,
+            _: Option<&mut CameraBoundsV4>,
+        ) -> i32 {
+            0
+        }
+        extern "system" fn walk() {
+            WALKS.set(WALKS.get() + 1);
+        }
+        /// A screen of 640x360 pixels at a scale of two.
+        struct Screen {
+            full: bool,
+            focused: bool,
+            hud_drag: bool,
+            shift: bool,
+            edge: [f32; 2],
+        }
+        // The way right and ahead after one frame with the mouse at a pixel.
+        let way = |screen: Screen, mouse: Option<[f32; 2]>| {
+            let ctx = egui::Context::default();
+            let mut viewport = Viewport {
+                camera: Some(LotCamera::facing(Vec3::Z, Vec3::ZERO)),
+                manual: Some(ManualCamera {
+                    setter: accept,
+                    bounds,
+                    walk,
+                    last: None,
+                    _library: None,
+                }),
+                ..Default::default()
+            };
+            viewport.bounds.edge = screen.edge;
+            let mut hud = hud::Layer::new(hud::Source::empty_fixture());
+            let size = egui::vec2(320., 180.);
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                focused: screen.focused,
+                events: vec![
+                    egui::Event::ModifiersChanged(egui::Modifiers {
+                        shift: screen.shift,
+                        ..Default::default()
+                    }),
+                    egui::Event::PointerMoved(egui::pos2(0., 0.)),
+                ],
+                ..Default::default()
+            };
+            raw.events.push(match mouse {
+                Some([x, y]) => egui::Event::PointerMoved(egui::pos2(x / 2., y / 2.)),
+                None => egui::Event::PointerGone,
+            });
+            let info = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            info.native_pixels_per_point = Some(2.);
+            info.fullscreen = Some(screen.full);
+            WALKS.set(0);
+            let mut output = ctx.run_ui(raw, |ui| {
+                let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                viewport.controls(ui, &response, &mut hud, screen.hud_drag);
+            });
+            output.textures_delta.clear();
+            let moved = viewport.camera.unwrap().eye - Vec3::Z;
+            let walked = moved != Vec3::ZERO;
+            assert_eq!(WALKS.get(), u32::from(walked));
+            assert_eq!(viewport.free_camera, walked);
+            assert_eq!(viewport.view_revision, u64::from(walked));
+            assert_eq!(moved.y, 0.);
+            [moved.x, -moved.z]
+        };
+        let full = || Screen {
+            full: true,
+            focused: true,
+            hud_drag: false,
+            shift: false,
+            edge: [6., 18.],
+        };
+        let [step, _] = way(full(), Some([639., 180.]));
+        assert!(step > 0.);
+        for (mouse, [right, ahead]) in [
+            ([639., 180.], [1., 0.]),
+            ([638., 180.], [0., 0.]),
+            ([0., 180.], [-1., 0.]),
+            ([1., 180.], [-1., 0.]),
+            ([2., 180.], [0., 0.]),
+            ([320., 0.], [0., 1.]),
+            ([320., 1.], [0., 1.]),
+            ([320., 2.], [0., 0.]),
+            ([320., 359.], [0., -1.]),
+            ([320., 358.], [0., 0.]),
+            ([639., 0.], [1., 1.]),
+            ([-300., 180.], [0., 0.]),
+            ([900., 180.], [0., 0.]),
+        ] {
+            let [x, z] = way(full(), Some(mouse));
+            let near = (x - right * step).abs() < 1e-5 && (z - ahead * step).abs() < 1e-5;
+            assert!(near, "{mouse:?}: {x} {z}");
+        }
+        let left = Some([0., 180.]);
+        let [fast, _] = way(
+            Screen {
+                shift: true,
+                ..full()
+            },
+            left,
+        );
+        assert!((fast + 3. * step).abs() < 1e-5, "{fast}");
+        let [dragged, _] = way(
+            Screen {
+                hud_drag: true,
+                ..full()
+            },
+            left,
+        );
+        assert!((dragged + step).abs() < 1e-5, "{dragged}");
+        for (screen, mouse) in [
+            (
+                Screen {
+                    full: false,
+                    ..full()
+                },
+                left,
+            ),
+            (
+                Screen {
+                    focused: false,
+                    ..full()
+                },
+                left,
+            ),
+            (
+                Screen {
+                    edge: [0.; 2],
+                    ..full()
+                },
+                left,
+            ),
+            (full(), None),
+        ] {
+            assert_eq!(way(screen, mouse), [0.; 2]);
         }
     }
 
@@ -3603,9 +3795,9 @@ pub(super) mod tests {
         thread_local!(static ROOF: std::cell::Cell<f32> = const { std::cell::Cell::new(12.) });
         extern "system" fn bounds(
             _: Option<&SavedCameraView>,
-            out: Option<&mut CameraBoundsV3>,
+            out: Option<&mut CameraBoundsV4>,
         ) -> i32 {
-            *out.unwrap() = CameraBoundsV3 {
+            *out.unwrap() = CameraBoundsV4 {
                 roof: ROOF.get(),
                 ..Default::default()
             };
@@ -3666,6 +3858,37 @@ pub(super) mod tests {
         }
         let low = eye(viewport.prepare(&lot, Some(scene), None, true)?.1);
         assert!(low.distance(Vec3::new(11., 10., 12.)) < 1e-3, "{low}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, uses only a synthetic lot"]
+    fn the_edge_of_the_screen_leaves_the_lot_alone_behind_create_a_sim() -> Result<()> {
+        let renderer = SavedSceneRenderer::open()?;
+        let mut lot = open_courtyard(
+            demo::courtyard(),
+            (&renderer.device, &renderer.queue),
+            &renderer.preview,
+        )?;
+        lot.place_in_world([0.; 3]);
+        let mut viewport = Viewport {
+            image: Some((
+                RenderTarget::new(&renderer.device, [320, 180]),
+                egui::TextureId::default(),
+            )),
+            ..Default::default()
+        };
+        viewport.bounds.edge = [3.5, 10.];
+        let mut scene = SavedCameraScene::default();
+        scene.view.optics.pose = SavedCameraView {
+            eye: [8., 10., 12.],
+            target: [0.; 3],
+        };
+        viewport.prepare(&lot, Some(scene), None, true)?;
+        assert_eq!(viewport.bounds.edge, [3.5, 10.]);
+        scene.view.cas = 1;
+        viewport.prepare(&lot, Some(scene), None, true)?;
+        assert_eq!(viewport.bounds.edge, [0.; 2]);
         Ok(())
     }
 
@@ -3870,9 +4093,9 @@ pub(super) mod tests {
         /// Ground that rises by half a metre a metre along X, and 0.5 m of air.
         extern "system" fn slope(
             view: Option<&SavedCameraView>,
-            out: Option<&mut CameraBoundsV3>,
+            out: Option<&mut CameraBoundsV4>,
         ) -> i32 {
-            *out.unwrap() = CameraBoundsV3 {
+            *out.unwrap() = CameraBoundsV4 {
                 pitch: [-1.4, 0., -0.1],
                 lowest: view.unwrap().eye[0] / 2. + 0.5,
                 ..Default::default()

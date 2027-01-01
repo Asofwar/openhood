@@ -142,6 +142,19 @@ pub(in crate::saved_native_reader) fn wheel(t: &[f32]) -> Option<[f32; 3]> {
         .then_some(wheel)
 }
 
+/// How fast the mouse at the edge of the screen moves a view at `distance`,
+/// alone and with Shift, in metres a second.
+pub(in crate::saved_native_reader) fn edge(t: &[f32], distance: f32) -> Option<[f32; 2]> {
+    if t.len() != 95 || t[49] <= 0. || t[52] <= t[49] {
+        return None;
+    }
+    let growth = (t[43] - 1.) / (t[52] - t[49]);
+    let edge = [t[6], t[7]].map(|speed| speed * (1. + growth * (distance - t[49])));
+    edge.iter()
+        .all(|v| v.is_finite() && *v > 0.)
+        .then_some(edge)
+}
+
 /// Returns whether the player has left the followed object, and an arrival at
 /// the limit of the regular distance or a departure from it.
 pub(super) fn advance(reader: &mut Reader, dt: f32, delta: [f32; 2]) -> (bool, Option<bool>) {
@@ -269,6 +282,27 @@ mod tests {
         }
         t[42] = 1.;
         assert!(wheel(&t).is_none());
+    }
+
+    /// The tuning of the installed game.
+    #[test]
+    fn the_edge_of_the_screen_moves_a_far_view_faster() {
+        let mut t = [0.; 95];
+        (t[6], t[7], t[43], t[49], t[52]) = (3.5, 10., 50., 3.125, 750.);
+        for (distance, slow) in [
+            (3.125, 3.5),
+            (10., 5.08),
+            (30., 9.67),
+            (110., 28.04),
+            (750., 175.),
+        ] {
+            let [alone, shift] = edge(&t, distance).unwrap();
+            assert!((alone - slow).abs() < 0.01, "{distance}: {alone}");
+            assert!((shift - alone * 10. / 3.5).abs() < 1e-3, "{shift}");
+        }
+        assert!(edge(&t, f32::NAN).is_none());
+        t[52] = t[49];
+        assert!(edge(&t, 10.).is_none());
     }
 
     #[test]

@@ -220,13 +220,35 @@ fn reach() -> [f32; 2] {
 }
 
 fn reach_from(view: SavedCameraView) -> [f32; 2] {
-    let mut bounds = crate::saved_camera::CameraBoundsV3::default();
-    let status = crate::saved_native_reader::ambience::openhood_camera_bounds_v3(
+    bounds_from(view).distances
+}
+
+fn bounds_from(view: SavedCameraView) -> crate::saved_camera::CameraBoundsV4 {
+    let mut bounds = crate::saved_camera::CameraBoundsV4::default();
+    let status = crate::saved_native_reader::ambience::openhood_camera_bounds_v4(
         Some(&view),
         Some(&mut bounds),
     );
     assert_eq!(status, 1);
-    bounds.distances
+    bounds
+}
+
+#[test]
+fn the_edge_of_the_screen_follows_its_option() {
+    use crate::device_config::state::set_property;
+    mounted(|| {
+        let mut tuning = profile();
+        (tuning[6], tuning[7], tuning[43]) = (3.5, 10., 50.);
+        camera::load_tuning(0, Some(Some(tuning)), 1);
+        let near = SavedCameraView {
+            eye: [0., 0., 2.],
+            target: [0.; 3],
+        };
+        for (option, edge) in [(0, [0.; 2]), (1, [3.5, 10.]), (0, [0.; 2])] {
+            set_property(Some("EdgeScrolling".into()), option);
+            assert_eq!(bounds_from(near).edge, edge);
+        }
+    });
 }
 
 #[test]
