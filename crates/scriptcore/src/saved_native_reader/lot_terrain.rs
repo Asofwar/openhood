@@ -97,7 +97,15 @@ pub unsafe extern "C" fn openhood_copy_lot_terrain_v1(
     surface.revision
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The resources that this thread has read, for tests of how often.
+    static READ: std::cell::RefCell<Vec<Tgi>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn bytes(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>> {
+    #[cfg(test)]
+    READ.with_borrow_mut(|read| read.push(key));
     Ok(package.stream(key)?.map(|bytes| bytes.into_owned()))
 }
 
@@ -165,7 +173,8 @@ fn edit(
     let old = grid.vertex(point, layer).context("missing ground vertex")?;
     let objects = Objects::read(reader, package, id, [point; 2]);
     let heights = [old, target];
-    if !constraints::allowed(package, id, &grid, point, layer, heights, &objects)? {
+    let built = constraints::Built::new(package, id);
+    if !constraints::allowed(&built, &grid, point, layer, heights, &objects)? {
         return Ok(false);
     }
     let mut water = bytes(package, water_key)?;

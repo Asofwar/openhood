@@ -4,8 +4,8 @@ use crate::{
     save_resource_scope::{active_package, mount_saved_world},
     saved_lot_groups::SavedLotBinding,
     saved_native_reader::{
-        footprints::ObjectFootprint, lot_queries::level_height, terrain_height, tool_edit,
-        SavedNativeReader, SavedPlacedLocation, SavedSpatialShape, TEST_WORLD,
+        footprints::ObjectFootprint, lot_queries::level_height, scene_media, terrain_height,
+        tool_edit, SavedNativeReader, SavedPlacedLocation, SavedSpatialShape, TEST_WORLD,
     },
     saved_world_routing::routing_fixture,
     script_events::take_lot_events,
@@ -464,6 +464,27 @@ fn objects_follow_a_levelled_lot_and_its_undo_and_redo() -> Result<()> {
 
 /// The ground may rise over the floor of the next level. What stands on it stays
 /// an object of the ground, with what it holds, and so comes back with it.
+#[test]
+fn an_edit_of_many_vertices_reads_what_stands_on_the_lot_once() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_saved_world(Arc::new(package(false)?), None, None)?;
+    let _reader = mount()?;
+    super::READ.take();
+    assert!(level_lot(6.));
+    let read = super::READ.take();
+    let walls = Tgi {
+        type_id: types::LOT_WALL,
+        group: crate::save_handles::WALL_QUERY_GRAPH_GROUP,
+        instance: ID,
+    };
+    for key in [floors::floor_pattern_key(ID), walls] {
+        assert_eq!(read.iter().filter(|&&one| one == key).count(), 1, "{key:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn an_object_raised_over_the_next_level_keeps_its_own() -> Result<()> {
     const HELD: u64 = 23;
@@ -1099,6 +1120,12 @@ fn a_brush_shows_its_width_and_state_on_the_ground() -> Result<()> {
     let base = package();
     for end in 0..2 {
         pointer(0, [3., 2.]);
+        // A lot that comes or goes empties the tables of the route search.
+        {
+            let mut readers = READERS.lock().unwrap();
+            let routes = &mut readers.active.as_mut().unwrap().routes;
+            routes.invalidate_lot_layout();
+        }
         hold();
         assert_ne!(look().1, still);
         if end == 0 {
@@ -1108,6 +1135,15 @@ fn a_brush_shows_its_width_and_state_on_the_ground() -> Result<()> {
         }
         assert_eq!(look().1, still);
         assert!(Arc::ptr_eq(&base, &package()));
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let saved = bytes(&base, floors::height_grid_key(ID))?;
+        let searched = reader.routes.cache.heights(ID);
+        assert!(searched.is_some());
+        assert!(
+            searched == saved.as_deref(),
+            "the searches have the saved ground"
+        );
     }
     // A stroke of paint shows a package of its own until the release.
     let product = brush_product(18, PAINT, false);
@@ -1122,6 +1158,17 @@ fn a_brush_shows_its_width_and_state_on_the_ground() -> Result<()> {
         anyhow::bail!("the paint is not seen during the stroke");
     };
     assert!(!Arc::ptr_eq(&first, &second));
+    // Another edit below the stroke has the lot read without the paint.
+    for redo in [true, false] {
+        tool_edit::change_history(redo);
+        assert!(tool_edit::ground::package(ID, &package()).is_none());
+        let before = scene_media::compositor_revision(ID);
+        hold();
+        assert!(tool_edit::ground::package(ID, &package()).is_some());
+        let after = scene_media::compositor_revision(ID);
+        assert!(after > before, "the scene reads the paint again");
+    }
+    let base = package();
     assert!(Arc::ptr_eq(&base, &package()));
     pointer(1, [4., 2.]);
     assert!(tool_edit::ground::package(ID, &package()).is_none());

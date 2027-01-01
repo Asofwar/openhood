@@ -165,7 +165,11 @@ fn collect(
     let Some(range) = range(points.iter().map(|&(at, _)| at)) else {
         return Ok(None);
     };
-    let objects = Objects::read(reader, package, lot.lot, range);
+    // The objects stand on the saved ground. A search of the routes, which may
+    // keep what it reads here, must not get the ground of a stroke.
+    let saved = save_resource_scope::active_package()?;
+    let objects = Objects::read(reader, saved.as_deref().unwrap_or(package), lot.lot, range);
+    let built = constraints::Built::new(package, lot.lot);
     let mut vertices = Vec::new();
     for (at, weight) in points {
         let before = grids.sample(at)?;
@@ -173,8 +177,7 @@ fn collect(
         if before != after
             && after.height.is_finite()
             && constraints::allowed(
-                package,
-                lot.lot,
+                &built,
                 &grids.ground,
                 at,
                 lot.layer,

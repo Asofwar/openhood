@@ -51,6 +51,10 @@ fn resume(reader: &mut Reader, lot: u64, base: &Arc<Package>) -> Option<Shown> {
         if let Ok(edited) = shown.change.staged(base) {
             shown.base = base.clone();
             shown.edited = Arc::new(edited);
+            // The scene may have read the lot without the stroke since then.
+            if shown.redrawn {
+                scene_media::show_anew(reader, lot);
+            }
             return Some(shown);
         }
     }

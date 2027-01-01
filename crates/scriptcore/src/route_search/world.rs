@@ -166,6 +166,13 @@ impl SearchCache {
         fresh.is_some() && self.edited_portals(routing) == fresh
     }
 
+    /// The grid of heights that the searches have of a lot.
+    #[cfg(all(test, native_stubs))]
+    pub(crate) fn heights(&self, id: u64) -> Option<&[u8]> {
+        let mut grids = self.0.get()?.as_ref()?.grids.iter();
+        grids.find(|grid| grid.id == id)?.heights.as_deref()
+    }
+
     /// The lot tables with the routing's shape edits applied. The edits
     /// only change with [`SavedWorldRouting::shape_revisions`], so searches
     /// share one copy until a revision or this cache changes. Where an owner
