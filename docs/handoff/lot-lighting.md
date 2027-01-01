@@ -73,5 +73,6 @@
 
 - `crates/world/src/lot_lighting.rs`, `lot_lighting_job.rs`, `lot_lighting_lights.rs`, `lot_lighting_ambient.rs`
 - `crates/ui/src/lot_data/installed/rooms.rs`, `wall_lighting.rs`, `room_lights.rs`, `roofs.rs`
+- `crates/ui/src/lot_data/viewer/ground_light.rs`, `crates/render/src/preview/gpu/terrain_paint.rs` (свет ламп на земле)
 - Описание: `docs/scriptcore/World.md`, раздел об освещении комнат участка.
 - Локальные спецификации (только на ПК владельца): `D:\OpenHood\lighting51\A-…D-*.md`.
