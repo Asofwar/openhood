@@ -1260,6 +1260,105 @@ fn lamps_light_a_street_at_night() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A light map of the world lights the picture of a tree that stands on its chunk,
+/// and no other model of the same draw.
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn lamps_light_the_picture_of_a_tree_at_night() -> anyhow::Result<()> {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    if cfg!(windows) {
+        descriptor.backends = wgpu::Backends::DX12;
+    }
+    let instance = wgpu::Instance::new(descriptor);
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let gpu = (&device, &queue);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+    let target = RenderTarget::new(&device, [97; 2]);
+    let plane = TerrainGrid::new([1; 2], 8.0, &[0.0; 4])?.mesh(1)?;
+    let gray = solid_texture(1, [128, 128, 128, 255]);
+    let base = preview.upload_images(&device, &queue, &[gray]);
+    let mesh = preview.upload(&device, &plane, &base, &[Some(0)])?;
+
+    // The lot begins 6 m before the edge between the first two chunks.
+    let solid = |color| vec![solid_texture(2, color)];
+    let colors = [(); 3].map(|()| solid([255, 0, 255, 255]));
+    let map = preview.upload_world_far_atlas(
+        gpu,
+        &WorldFarTerrainSource {
+            origin: [250.0, 64.0],
+            axes: [[1.0, 0.0], [0.0, 1.0]],
+            origins: &[[0, 0], [256, 0], [512, 0]],
+            colors: &colors,
+            light_maps: Some(WorldTerrainLightMaps {
+                radius: 10.0,
+                colors: &[solid([0, 0, 100, 255]), solid([0, 100, 0, 255])],
+                origins: &[[256, 0], [0, 0]],
+            }),
+            normal_maps: None,
+        },
+        2 * 1024 * 1024,
+    )?;
+    let map = preview.lamp_map(&device, &map)?.expect("two light maps");
+    let tile = |x| map.tiles().at([x, 0.0]);
+    assert!(tile(300.0).is_none(), "the third chunk has no light map");
+    let mut buffer = InstanceBuffer::new_with_billboards(&device, 1)?;
+    let mut center = |map: Option<_>, instance: Instance, glow, opacity| {
+        buffer.set_lamp_map(map);
+        let camera = CameraView::look_at([4.0, 2.0, 4.0], [4.0, 0.0, 4.0], 1.0, [0.1, 100.0])?
+            .with_night_glow(glow);
+        let scene = SceneBatches {
+            surfaces: &[],
+            objects: Some(SceneInstances {
+                buffer: &buffer,
+                transforms: &[instance],
+                batches: &[InstanceBatch {
+                    mesh: &mesh,
+                    instances: 0..1,
+                    opacity,
+                }],
+                individual_draws: false,
+            }),
+        };
+        let light = SceneLight {
+            toward_light: [0.0, 1.0, 0.0],
+            shadows: false,
+            timestamps: false,
+        };
+        renderer.draw(gpu, &preview, &target, &camera, &scene, light)?;
+        let pixels = support::read_texture(&device, &queue, target.color.texture())?;
+        anyhow::Ok(pixels[48 * 97 + 48])
+    };
+    let plain = Instance::new([0.0; 3], 1.0, 0.0);
+    let unit = [0.0, 0.0, 1.0, 1.0];
+    let tree = plain.with_billboard_frames(unit, unit, 0.0, 0.3);
+    let first = tree.with_lamp_tile(tile(0.0).expect("the first chunk"));
+    let second = tree.with_lamp_tile(tile(8.0).expect("the second chunk"));
+    let map = || Some(map.clone());
+    let dark = center(None, tree, 1.0, 1.0)?;
+    let green = center(map(), first, 1.0, 1.0)?;
+    let blue = center(map(), second, 1.0, 1.0)?;
+    let day = center(map(), first, 0.0, 1.0)?;
+    let unlit = center(map(), tree, 1.0, 1.0)?;
+    let model = center(map(), plain, 1.0, 1.0)?;
+    let fading_dark = center(None, tree, 1.0, 0.5)?;
+    let fading = center(map(), first, 1.0, 0.5)?;
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("tree light GPU validation: {error}");
+    }
+    assert!(green[1] > dark[1] + 10, "lit {green:?}, unlit {dark:?}");
+    assert_eq!([green[0], green[2]], [dark[0], dark[2]]);
+    assert!(blue[2] > dark[2] + 10, "lit {blue:?}, unlit {dark:?}");
+    assert_eq!(blue[..2], dark[..2], "the chunk of the root lights it all");
+    assert_eq!(day, dark, "no lamp shows by day");
+    assert_eq!(unlit, dark, "a tree off the maps");
+    assert_eq!(model, dark, "an ordinary model takes no light map");
+    assert!(fading[1] > fading_dark[1] + 5, "{fading:?} {fading_dark:?}");
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a local wgpu adapter"]
 fn far_world_normal_map_lights_only_unpainted_far_terrain() -> anyhow::Result<()> {

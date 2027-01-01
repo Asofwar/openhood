@@ -110,6 +110,8 @@ pub(super) struct PlantFrame {
     wanted: BTreeMap<Tgi, Wanted>,
     /// Kinds whose texture cannot be read.
     failed: BTreeSet<Tgi>,
+    /// Kinds in view whose texture found no room in the memory.
+    pub waiting_for_memory: usize,
     pending: bool,
 }
 
@@ -173,30 +175,62 @@ impl PlantFrame {
         let mut missing = BTreeMap::new();
         let mut used = BTreeSet::new();
         for (&kind, wanted) in &mut self.wanted {
-            let mut images = BTreeMap::new();
-            let mut waiting = false;
-            for key in wanted.grown.textures.into_iter().flatten() {
-                used.insert(key);
-                let request = requests
-                    .entry(key)
-                    .or_insert_with(|| server.load_at_distance(key, wanted.distance));
-                server.renew(request);
-                match request.state() {
-                    AssetState::Loading => waiting = true,
-                    AssetState::Ready(image) => {
-                        images.insert(key, image);
-                    }
-                    AssetState::Failed(error) => {
-                        missing.insert(key, error);
-                        self.failed.insert(kind);
-                    }
-                }
+            let textures = wanted.grown.textures;
+            used.extend(textures.into_iter().flatten());
+            let request = request_images(server, requests, textures, wanted.distance);
+            if !request.missing.is_empty() {
+                self.failed.insert(kind);
             }
-            wanted.images = (!waiting).then_some(images);
+            missing.extend(request.missing);
+            wanted.images = request.images;
+            self.waiting_for_memory += usize::from(request.refused && wanted.in_view);
         }
         requests.retain(|key, _| used.contains(key));
         self.wanted.retain(|kind, _| !self.failed.contains(kind));
         missing
+    }
+}
+
+/// What a frame knows of the textures of one kind.
+struct ImageRequests {
+    /// Every texture that was read, once none is being loaded.
+    images: Option<BTreeMap<Tgi, AssetRef<PlantImage>>>,
+    missing: BTreeMap<Tgi, Arc<str>>,
+    /// A texture found no room in the memory. The frame that asks for it again
+    /// counts too, because its plants are already chosen without the kind.
+    refused: bool,
+}
+
+fn request_images(
+    server: &AssetServer,
+    requests: &mut BTreeMap<Tgi, Handle<PlantImage>>,
+    textures: [Option<Tgi>; 2],
+    distance: f32,
+) -> ImageRequests {
+    let mut images = BTreeMap::new();
+    let mut missing = BTreeMap::new();
+    let (mut waiting, mut refused) = (false, false);
+    for key in textures.into_iter().flatten() {
+        let request = requests
+            .entry(key)
+            .or_insert_with(|| server.load_at_distance(key, distance));
+        refused |= request.is_refused();
+        server.renew(request);
+        match request.state() {
+            AssetState::Loading => waiting = true,
+            AssetState::Ready(image) => {
+                images.insert(key, image);
+            }
+            AssetState::Failed(error) => {
+                refused |= request.is_refused();
+                missing.insert(key, error);
+            }
+        }
+    }
+    ImageRequests {
+        images: (!waiting).then_some(images),
+        missing,
+        refused,
     }
 }
 
@@ -549,6 +583,65 @@ mod tests {
         assert_eq!(left(169, &near[1..]).0, [2, 3]);
         // A reflection shows no plant and drops only what it must.
         assert_eq!(left(169, &[]).0, [1, 3]);
+    }
+
+    /// Takes nearly the whole memory.
+    struct Filler;
+
+    #[test]
+    fn a_picture_waits_for_a_plant_texture_without_memory_but_not_for_a_missing_one() -> Result<()>
+    {
+        use oh_render::preview::PixelLayout;
+
+        const LIMIT: usize = 1024;
+        let mut server = AssetServer::with_resident_limit(Vfs::new(Vec::new())?, 1, LIMIT)?;
+        server.register(|_, _| Ok(LoadedAsset::new(Filler, LIMIT - 8)))?;
+        server.register(|_, tgi| {
+            anyhow::ensure!(tgi == key(1), "missing");
+            let base = PreparedTexture {
+                size: [4; 2],
+                row_pitch: 16,
+                layout: PixelLayout::Rgba8,
+                data: vec![0; 64],
+            };
+            let levels = Vec::new();
+            Ok(LoadedAsset::new(PlantImage { base, levels }, 64))
+        })?;
+        let filler = server.load::<Filler>(key(0));
+        while matches!(filler.state(), AssetState::Loading) {
+            std::thread::yield_now();
+        }
+        let mut requests = BTreeMap::new();
+        let mut frame = |texture| {
+            let textures = [None, Some(key(texture))];
+            request_images(&server, &mut requests, textures, 1.)
+        };
+        let mut settle = |texture| loop {
+            let request = frame(texture);
+            if request.images.is_some() {
+                break request;
+            }
+            std::thread::yield_now();
+        };
+        for _ in 0..2 {
+            let refused = settle(1);
+            assert!(refused.refused && refused.missing.len() == 1);
+        }
+        let absent = settle(2);
+        assert!(!absent.refused && absent.missing.len() == 1);
+
+        // The frame that asks again still shows the plant as refused.
+        drop(filler);
+        assert!(frame(1).refused);
+        let ready = loop {
+            let request = frame(1);
+            if request.images.is_some() {
+                break request;
+            }
+            std::thread::yield_now();
+        };
+        assert!(!ready.refused && ready.missing.is_empty());
+        Ok(())
     }
 
     fn plant(kind: u64, placement_index: usize) -> PlantInstance {

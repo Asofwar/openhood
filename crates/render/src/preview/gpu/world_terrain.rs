@@ -5,6 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::{util::DeviceExt, *};
 
 use super::{PixelLayout, PreparedTexture};
+use crate::preview::view::LAMP_TILE_COLUMNS;
 
 const MAX_CHUNKS: usize = 4;
 const MAX_LAYERS: usize = 12;
@@ -84,7 +85,57 @@ pub struct GpuFarTerrainAtlas {
     pub(super) normal_maps: Option<TextureView>,
     pub(super) sampler: Sampler,
     pub(super) tiles: BTreeMap<[u32; 2], FarTerrainTileGpu>,
+    /// The chunks with a light map, which show the light of the lamps at night.
+    pub(super) lamp_tiles: LampTiles,
     bytes: usize,
+}
+
+/// Where the chunks with a light map lie under a lot, and their layers.
+#[derive(Clone, Debug)]
+pub struct LampTiles {
+    origin: [f32; 2],
+    axes: [[f32; 2]; 2],
+    layers: BTreeMap<[u32; 2], u32>,
+}
+
+impl LampTiles {
+    /// Takes the world XZ of the lot origin, the world displacements of the local X
+    /// and Z axes, and the layer of the light map for the origin of each chunk.
+    pub fn new(
+        origin: [f32; 2],
+        axes: [[f32; 2]; 2],
+        layers: impl IntoIterator<Item = ([u32; 2], u32)>,
+    ) -> Self {
+        Self {
+            origin,
+            axes,
+            layers: layers.into_iter().collect(),
+        }
+    }
+
+    /// Finds the chunk under a place of the lot: its layer and its column and row.
+    pub fn at(&self, [x, z]: [f32; 2]) -> Option<LampTile> {
+        let [x_axis, z_axis] = self.axes;
+        let [column, row] =
+            [0, 1].map(|i| (self.origin[i] + x * x_axis[i] + z * z_axis[i]) / MASK_SIDE as f32);
+        if !(column >= 0. && row >= 0.) {
+            return None;
+        }
+        let chunk = [column as u32, row as u32];
+        if chunk.iter().any(|&place| place >= LAMP_TILE_COLUMNS) {
+            return None;
+        }
+        let origin = chunk.map(|place| place * MASK_SIDE);
+        let &layer = self.layers.get(&origin)?;
+        Some(LampTile { layer, chunk })
+    }
+}
+
+/// A chunk of the world whose light map lights a billboard at night.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LampTile {
+    pub(in crate::preview) layer: u32,
+    pub(in crate::preview) chunk: [u32; 2],
 }
 
 impl GpuFarTerrainAtlas {
@@ -807,6 +858,10 @@ pub(super) fn upload_far_atlas(
                 TextureFormat::Rgba8Unorm,
             )
         });
+    let layers = (plan.tiles.iter())
+        .map(|(&origin, params)| (origin, params.light_layers[0]))
+        .filter(|&(_, layer)| layer != u32::MAX);
+    let lamp_tiles = LampTiles::new(source.origin, source.axes, layers);
     let tiles = plan
         .tiles
         .into_iter()
@@ -829,6 +884,7 @@ pub(super) fn upload_far_atlas(
         normal_maps,
         sampler: composite_sampler(device),
         tiles,
+        lamp_tiles,
         bytes: plan.bytes,
     })
 }
@@ -956,6 +1012,21 @@ mod tests {
         source.origins = &[[256, 0], [512, 0]];
         assert!(source.payload_bytes(&limits).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_place_of_a_turned_lot_finds_the_light_map_of_its_chunk() {
+        // The local X axis points along world Z.
+        let tiles = LampTiles::new(
+            [250., 10.],
+            [[0., 1.], [-1., 0.]],
+            [([0, 0], 3), ([256, 256], 5)],
+        );
+        let layer = |place| tiles.at(place).map(|tile| (tile.layer, tile.chunk));
+        assert_eq!(layer([0., 0.]), Some((3, [0, 0])));
+        assert_eq!(layer([250., -10.]), Some((5, [1, 1])));
+        assert_eq!(layer([0., -10.]), None, "a chunk without a light map");
+        assert_eq!(layer([-20., 0.]), None, "outside the world");
     }
 
     #[test]
