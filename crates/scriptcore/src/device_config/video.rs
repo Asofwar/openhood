@@ -92,6 +92,12 @@ pub(super) fn adapter() -> Option<&'static Adapter> {
     ADAPTER.get_or_init(enumerate).as_ref()
 }
 
+/// Modes of the adapter. Windows lists no adapter while no screen is
+/// connected; that is an empty list and not a missing answer.
+fn listed(adapter: Option<&Adapter>) -> &[[u32; 3]] {
+    adapter.map_or(&[], |adapter| &adapter.modes)
+}
+
 fn sorted_modes(modes: &[[u32; 3]]) -> Vec<u64> {
     let mut list: Vec<_> = modes
         .iter()
@@ -112,20 +118,14 @@ fn packed(modes: &[[u32; 3]]) -> Vec<u32> {
 
 /// The caller owns an Automation UInt64 array with one entry per mode.
 pub(crate) fn original_resolutions() -> *mut c_void {
-    let Some(adapter) = adapter() else {
-        return ptr::null_mut();
-    };
-    crate::native::safearray::allocate(&sorted_modes(&adapter.modes)).unwrap_or_else(|error| {
+    crate::native::safearray::allocate(&sorted_modes(listed(adapter()))).unwrap_or_else(|error| {
         eprintln!("Cannot return display modes: {error:#}");
         ptr::null_mut()
     })
 }
 
 pub(crate) fn resolutions() -> *mut c_void {
-    let Some(adapter) = adapter() else {
-        return ptr::null_mut();
-    };
-    crate::slots::allocate_words(&packed(&adapter.modes)).unwrap_or_else(|_| {
+    crate::slots::allocate_words(&packed(listed(adapter()))).unwrap_or_else(|_| {
         crate::saved_native_reader::record_unimplemented("DeviceConfig_GetResolutionList");
         ptr::null_mut()
     })
@@ -251,6 +251,17 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn without_an_adapter_the_two_extra_modes_are_listed() {
+        assert_eq!(packed(listed(None)), [480 << 16, 640, 600 << 16, 800]);
+        // Also on a computer whose screen is off the script gets an array.
+        let array = original_resolutions();
+        assert!(!array.is_null());
+        // SAFETY: this test owns the descriptor until its release.
+        unsafe { crate::native::safearray::release(array).unwrap() };
+    }
+
     #[test]
     fn database_limits_matches_to_the_active_vendor_and_uses_aliases() {
         let cards="vendor \"A\" 0x1\ncard 0x20 \"skip\"\nend\nvendor \"B\" 0x2 0x3\ncard 0x20 \"fixture\" unsupported\nend";
