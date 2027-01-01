@@ -601,10 +601,11 @@ impl LotObjectGpu {
         renderer: &PreviewRenderer,
         frame: &ObjectFrame,
     ) -> Result<PreparedObjectDraw<'_>> {
-        let (draw, _) = self.prepare_with_terrain_shadow(gpu, renderer, frame, None, None)?;
+        let (draw, _) = self.prepare_view(gpu, renderer, frame, None, None, false)?;
         Ok(draw)
     }
 
+    /// Prepares the main view. `placements` is there only while a cursor needs it.
     pub(in crate::lot_data) fn prepare_with_terrain_shadow(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),
@@ -612,6 +613,18 @@ impl LotObjectGpu {
         frame: &ObjectFrame,
         shadow: Option<&ObjectFrame>,
         placements: Option<&mut Vec<usize>>,
+    ) -> Result<(PreparedObjectDraw<'_>, Option<PreparedObjectDraw<'_>>)> {
+        self.prepare_view(gpu, renderer, frame, shadow, placements, true)
+    }
+
+    fn prepare_view(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        renderer: &PreviewRenderer,
+        frame: &ObjectFrame,
+        shadow: Option<&ObjectFrame>,
+        placements: Option<&mut Vec<usize>>,
+        main_view: bool,
     ) -> Result<(PreparedObjectDraw<'_>, Option<PreparedObjectDraw<'_>>)> {
         let (device, queue) = gpu;
         let transform_bytes = InstanceBuffer::allocation_bytes(self.capacity, false)?;
@@ -627,7 +640,6 @@ impl LotObjectGpu {
         self.transforms.clear();
         self.shadow_transforms.clear();
         let limits = (self.capacity, self.budget);
-        let main_view = placements.is_some();
         let mut main = shared.draw(frame, limits, &mut self.transforms, placements);
         // Main-view atlas frames have priority over additional shadow casters.
         let has_billboards = self.buffer.supports_billboards();

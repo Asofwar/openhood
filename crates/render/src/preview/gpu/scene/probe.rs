@@ -60,6 +60,7 @@ pub struct SceneProbe {
     resolution: u32,
     pending: Option<Receiver<std::result::Result<(), BufferAsyncError>>>,
     cube: Option<Arc<GpuCube>>,
+    room: Option<Arc<GpuCube>>,
     diffuse: Option<ExteriorDiffuse>,
     sky: Option<ExteriorSky>,
     raw_capture_color: bool,
@@ -193,6 +194,7 @@ impl SceneProbe {
             resolution,
             pending: None,
             cube: None,
+            room: None,
             diffuse: None,
             sky: None,
             raw_capture_color: false,
@@ -477,6 +479,16 @@ impl SceneProbe {
 
     pub(in crate::preview::gpu) fn captured_cube(&self) -> Option<&GpuCube> {
         self.cube.as_deref()
+    }
+
+    /// What shining objects in rooms reflect, whether or not a capture is done.
+    /// The caller counts the memory of the cube.
+    pub fn set_room_cube(&mut self, cube: Option<Arc<GpuCube>>) {
+        self.room = cube;
+    }
+
+    pub(super) fn room_cube(&self) -> Option<&GpuCube> {
+        self.room.as_deref()
     }
 
     pub(super) fn diffuse_cube(&self) -> Option<&TextureView> {

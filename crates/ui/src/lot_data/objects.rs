@@ -2300,9 +2300,8 @@ fn resolve_colors(
     let mut refused = false;
     let mut held = Vec::new();
     let base_count = lod.colors.len() + lod.particle_jets.len();
-    let in_room = group.instances.iter().all(|instance| instance.in_room);
     let shines: Vec<_> = (0..lod.mesh.parts.len())
-        .filter(|_| !in_room && assets.gpu.is_some_and(LotObjectGpu::shows_shine))
+        .filter(|_| assets.gpu.is_some_and(LotObjectGpu::shows_shine))
         .map(|part| {
             Some(
                 lod.diffuse_uses
@@ -2380,6 +2379,15 @@ fn resolve_colors(
                 });
                 assets.server.renew(&mut request.handle);
                 match request.handle.state() {
+                    // An object that the card already has stays in sight meanwhile.
+                    AssetState::Loading
+                        if index >= shine_base
+                            && group.colors[index - shine_base].is_some_and(|color| {
+                                frame.resident_images.contains_key(&color)
+                            }) =>
+                    {
+                        break;
+                    }
                     AssetState::Loading => {
                         ready = false;
                         break;
