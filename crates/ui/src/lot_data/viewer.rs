@@ -65,6 +65,8 @@ struct ExteriorProbe {
     requested_at: Option<Instant>,
     /// Views, light and next face of a capture that takes one face a frame.
     capture: Option<([CameraView; 6], SceneLight, usize)>,
+    /// How long the capture has waited for objects without memory.
+    wait: Option<PictureWait>,
     /// Which hours the captures are for, once the sky of the world is known.
     clock: Option<sky::ReflectionClock>,
 }
@@ -254,6 +256,7 @@ impl ExteriorProbe {
     /// The reflection no longer shows the scene: it is taken again at once.
     fn scene_changed(&mut self) {
         self.requested_at = None;
+        self.wait = None;
         if let Some(clock) = &mut self.clock {
             clock.restart();
         }
@@ -586,7 +589,8 @@ pub struct LotFrameStatus {
     pub object_nodes_pending: bool,
     /// Failed model or texture loads for detail objects submitted by this lot.
     pub detail_load_failures: usize,
-    /// Objects left out of this frame because the memory had no room for their model.
+    /// Objects left out of this frame because the memory had no room for their model,
+    /// and kinds of plants that are flat or absent for want of it.
     pub waiting_for_memory: usize,
     /// Delay until a material animation, reflection probe, or shadow caster needs a redraw.
     pub next_animation_frame: Option<std::time::Duration>,
@@ -660,6 +664,8 @@ pub struct OpenLot {
     /// The lot is on screen, not one beside it.
     watched: bool,
     profile_bloom: Option<bool>,
+    /// Whether the running game lets the scene bloom at all.
+    post_process: bool,
     neighborhood_lods: Vec<WorldContextMesh>,
     saved_exterior: Option<WorldContextMesh>,
     world_terrain_selection: Option<WorldTerrainSelection>,
@@ -1639,6 +1645,7 @@ fn prepare_open_lot(
                 objects,
                 requested_at: None,
                 capture: None,
+                wait: None,
                 clock: None,
             })
         })();
@@ -1721,6 +1728,7 @@ fn prepare_open_lot(
         sky_material_tried: false,
         watched: true,
         profile_bloom: installed_settings.and_then(TerrainLod::bloom_high_resolution),
+        post_process: true,
         neighborhood_lods,
         saved_exterior,
         world_terrain_selection,
@@ -2346,6 +2354,7 @@ mod pond;
 mod pools;
 mod precipitation;
 mod room_light;
+mod scene_detail;
 mod sky;
 mod terrain_update;
 #[cfg(test)]
@@ -3491,6 +3500,7 @@ impl OpenLot {
                 }
             } else {
                 probe.objects.release_probe_resources();
+                probe.wait = None;
                 if probe.capture.take().is_some() {
                     probe.requested_at = None;
                 }
@@ -3548,13 +3558,10 @@ impl OpenLot {
                 let mut frame = probe
                     .objects
                     .update_probe(&self.assets, &views, &self.object_gpu);
-                if frame
-                    .objects
-                    .values()
-                    .any(|state| matches!(state, ObjectStatus::Loading))
-                {
+                if photo::probe_waits(&mut probe.wait, &frame.objects, Instant::now())? {
                     probe.capture = (face > 0).then_some((views, light, face));
-                    if frame.waits_for_memory {
+                    let refused = |state: &_| matches!(state, ObjectStatus::Waiting(_));
+                    if frame.waits_for_memory || frame.objects.values().any(refused) {
                         // The probe draws once it has everything. Until then its
                         // images go to the card, or they would fill the memory.
                         let held = self.object_gpu.prepare(gpu, preview, &frame)?;
@@ -3644,6 +3651,7 @@ impl OpenLot {
                     probe.capture = Some((views, light, face + 1));
                 } else {
                     probe.objects.release_probe_resources();
+                    probe.wait = None;
                 }
                 Ok(())
             })();
@@ -3655,6 +3663,7 @@ impl OpenLot {
                     clock.failed();
                 }
                 probe.objects.release_probe_resources();
+                probe.wait = None;
             }
         }
         let exterior_probe = self.exterior_probe.as_ref().filter(|_| exterior);
@@ -4142,6 +4151,7 @@ impl OpenLot {
             resource_loads: metrics.loads,
             over_budget: prepared.stats.omitted_by_budget,
             pending_resources: metrics.pending,
+            waiting_for_memory: frame.plants_without_memory(),
             object_nodes_pending: detail_roots(&self.levels, self.lot_lighting_lowest_level)
                 .any(|id| frame.pending_levels.contains(&id) || self.indicators.pending(id)),
             next_animation_frame: frame

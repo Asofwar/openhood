@@ -181,6 +181,8 @@ pub struct PictureWait {
     start: Instant,
     /// When everything but the objects without memory was drawn.
     memory: Option<Instant>,
+    /// The log has the objects that did not come in time.
+    reported: bool,
 }
 
 impl PictureWait {
@@ -188,6 +190,7 @@ impl PictureWait {
         Self {
             start,
             memory: None,
+            reported: false,
         }
     }
 
@@ -203,9 +206,9 @@ impl PictureWait {
         if let Some(since) = self.memory {
             // From here on the picture can be taken: it must not fail any more.
             let over = now.duration_since(since) >= MEMORY_DEADLINE;
-            if over {
+            if over && !std::mem::replace(&mut self.reported, true) {
                 eprintln!(
-                    "lot thumbnail: {} objects still wait for memory and {} still load after {} s, the picture is taken without them",
+                    "lot picture: {} objects still wait for memory and {} still load after {} s, it is taken without them",
                     status.waiting_for_memory,
                     status.loading,
                     MEMORY_DEADLINE.as_secs()
@@ -219,6 +222,29 @@ impl PictureWait {
         );
         Ok(false)
     }
+}
+
+/// Whether the next face of a reflection is not drawn yet: an object still
+/// loads, or it found no room in the memory and [`PictureWait`] gives it time.
+pub(super) fn probe_waits(
+    wait: &mut Option<PictureWait>,
+    objects: &BTreeMap<u32, ObjectStatus>,
+    now: Instant,
+) -> Result<bool> {
+    let count = |kind: fn(&ObjectStatus) -> bool| objects.values().filter(|&s| kind(s)).count();
+    if count(|state| matches!(state, ObjectStatus::Loading)) > 0 {
+        // A capture has no deadline for these, unlike the picture of a lot.
+        return Ok(true);
+    }
+    let status = LotFrameStatus {
+        waiting_for_memory: count(|state| matches!(state, ObjectStatus::Waiting(_))),
+        ..Default::default()
+    };
+    if status.waiting_for_memory == 0 {
+        return Ok(false);
+    }
+    let wait = wait.get_or_insert_with(|| PictureWait::new(now));
+    Ok(!wait.is_over(&status, true, now)?)
 }
 
 #[test]
@@ -282,6 +308,104 @@ mod tests {
         let mut wait = PictureWait::new(start);
         assert!(!wait.is_over(&loading, true, at(59.))?);
         assert!(wait.is_over(&loading, true, at(60.)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_reflection_waits_once_for_memory_and_as_long_as_it_takes_for_loading() -> Result<()> {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs_f32(seconds);
+        let objects = |states: &[ObjectStatus]| (0..).zip(states.iter().cloned()).collect();
+        let refused = objects(&[ObjectStatus::Ready, ObjectStatus::Waiting("full".into())]);
+        let loading = objects(&[ObjectStatus::Loading, ObjectStatus::Waiting("full".into())]);
+        let missing = objects(&[ObjectStatus::Hidden, ObjectStatus::Missing("none".into())]);
+
+        let mut wait = None;
+        assert!(!probe_waits(&mut wait, &missing, start)?);
+        assert!(probe_waits(&mut wait, &loading, start)?);
+        assert!(probe_waits(&mut wait, &loading, at(100.))?);
+        assert!(wait.is_none());
+        assert!(probe_waits(&mut wait, &refused, at(100.))?);
+        // Room was found.
+        assert!(!probe_waits(&mut wait, &missing, at(101.))?);
+        assert!(probe_waits(&mut wait, &refused, at(101.9))?);
+        // No room in time: this face and the next ones are drawn.
+        for after in [102., 102.1] {
+            assert!(!probe_waits(&mut wait, &refused, at(after))?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_reflection_shows_the_objects_that_waited_for_memory() -> Result<()> {
+        const LIMIT: usize = 32 << 20;
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        if cfg!(windows) {
+            descriptor.backends = wgpu::Backends::DX12;
+        }
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let gpu = (&device, &queue);
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, Default::default())?;
+        for freed in [true, false] {
+            let mut lot = open_lot(demo::PRESET, &[], 0, LIMIT, gpu, &preview)?;
+            // The demo has no world, so it gets its reflection here.
+            lot.exterior_probe = Some(ExteriorProbe {
+                target: SceneProbe::new(&device, &preview, 64)?,
+                objects: LotObjects::new(&demo::courtyard(), 32.)?,
+                requested_at: None,
+                capture: None,
+                wait: None,
+                clock: None,
+            });
+            lot.assets
+                .register(|_, _| Ok(LoadedAsset::new(Filler, LIMIT - 64)))?;
+            let filler = lot.assets.load::<Filler>(Tgi {
+                type_id: 0,
+                group: 0,
+                instance: 0,
+            });
+            while matches!(filler.state(), AssetState::Loading) {
+                std::thread::yield_now();
+            }
+            let mut filler = Some(filler);
+            let target = RenderTarget::new(&device, [192, 128]);
+            let camera = lot.start.view([192, 128])?;
+            let options = LotFrameOptions {
+                view: BuildingView::Exterior,
+                roofs: RoofVisibility::Hidden,
+                light: SceneLight::default(),
+            };
+            let start = Instant::now();
+            let mut waited = None;
+            let mut last = LotFrameStatus::default();
+            loop {
+                let probe = lot.exterior_probe.as_ref().context("no reflection")?;
+                if probe.requested_at.is_some() {
+                    break;
+                }
+                if let Some(wait) = &probe.wait {
+                    waited.get_or_insert(wait.start);
+                    if freed {
+                        filler = None;
+                    }
+                }
+                ensure!(start.elapsed().as_secs() < 30, "no capture began");
+                (last, _) = lot.draw(gpu, &preview, &renderer, &target, &camera, &options)?;
+                device.poll(wgpu::PollType::wait_indefinitely())?;
+            }
+            let waited = waited.context("the reflection did not wait")?.elapsed();
+            eprintln!(
+                "freed {freed}: {waited:?}, {} without memory",
+                last.waiting_for_memory
+            );
+            assert_eq!(waited < MEMORY_DEADLINE, freed, "{waited:?}");
+            assert_eq!(last.waiting_for_memory == 0, freed);
+            drop(filler);
+        }
         Ok(())
     }
 

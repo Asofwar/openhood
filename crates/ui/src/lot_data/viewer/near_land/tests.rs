@@ -95,7 +95,7 @@ fn border(mesh: &PreparedMesh, axis: usize, at: f32) -> Vec<Option<[f32; 2]>> {
     heights
 }
 
-fn sunset_valley() -> Result<PathBuf> {
+pub(in super::super) fn sunset_valley() -> Result<PathBuf> {
     let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
     Ok(PathBuf::from(root).join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world"))
 }
