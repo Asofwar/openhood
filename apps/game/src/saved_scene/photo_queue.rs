@@ -3,6 +3,7 @@
 use super::{SceneRequest, REQUESTS};
 use anyhow::{ensure, Context, Result};
 use oh_scriptcore::photo_frame::{PHOTO_BYTES, PHOTO_WAIT_ABORTED, PHOTO_WAIT_EXPIRED};
+use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -78,6 +79,42 @@ impl Models {
             Self::Opening | Self::Unlit => self.limit(),
             Self::Loading | Self::Waiting => TRIES,
             Self::Unknown | Self::Settled => 0,
+        }
+    }
+}
+
+/// One try of a photo on the window's lot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Try {
+    /// Its number, from one.
+    Number(u32),
+    /// No later frame can help: the picture is taken as it is.
+    Last,
+}
+
+impl Try {
+    /// Whether the picture is taken although its frame knew `models`.
+    pub(super) fn takes(self, models: Models) -> bool {
+        match self {
+            Self::Number(number) => number >= models.patience(),
+            Self::Last => true,
+        }
+    }
+}
+
+/// What a try of a photo gave.
+pub(super) enum Shot<V> {
+    Taken(Vec<u8>),
+    /// Something in its view still loads: what the next try needs.
+    Again(V),
+}
+
+impl<V> Shot<V> {
+    /// The picture of [`Try::Last`].
+    pub(super) fn taken(self) -> Result<Vec<u8>> {
+        match self {
+            Self::Taken(pixels) => Ok(pixels),
+            Self::Again(_) => anyhow::bail!("the last try of a photo took no picture"),
         }
     }
 }
@@ -255,6 +292,83 @@ impl<R> Waiting<R> {
     pub(super) fn close(&mut self) -> Vec<(Request, R)> {
         self.closed = true;
         self.abandon()
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed
+    }
+}
+
+type Reply = mpsc::Sender<Result<Vec<u8>>>;
+
+/// Photos of the window's lot whose first try lacked something that its own
+/// camera needs, in arrival order, each with the number of its next try. They
+/// have their camera and need no subject any more, so none of them expires.
+/// Like those of [`Waiting`] they block their script workers: whoever stops
+/// the frames must [`Self::finish`] them.
+pub(super) struct Begun<V>(VecDeque<(Request, Reply, V, u32)>);
+
+impl<V> Default for Begun<V> {
+    fn default() -> Self {
+        Self(VecDeque::new())
+    }
+}
+
+impl<V> Begun<V> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn subjects(&self) -> impl Iterator<Item = u64> + '_ {
+        let photos = self.0.iter();
+        photos.flat_map(|(request, ..)| request.subjects.iter().copied())
+    }
+
+    /// The first try. Without later `frames` of its lot it is the last one.
+    pub(super) fn begin(
+        &mut self,
+        (request, reply): (Request, Reply),
+        frames: bool,
+        shoot: impl FnOnce(&Request, Option<&V>, Try) -> Result<Shot<V>>,
+    ) {
+        let this = if frames { Try::Number(1) } else { Try::Last };
+        match shoot(&request, None, this) {
+            Ok(Shot::Again(next)) if frames => self.0.push_back((request, reply, next, 2)),
+            shot => {
+                let _ = reply.send(shot.and_then(Shot::taken));
+            }
+        }
+    }
+
+    /// After a drawn live frame of the lot: one try of the first photo, so
+    /// that the window never draws more than one frame besides its own.
+    pub(super) fn after_frame(
+        &mut self,
+        shoot: impl FnOnce(&Request, Option<&V>, Try) -> Result<Shot<V>>,
+    ) {
+        let Some((request, reply, begun, number)) = self.0.pop_front() else {
+            return;
+        };
+        match shoot(&request, Some(&begun), Try::Number(number)) {
+            Ok(Shot::Again(next)) => self.0.push_front((request, reply, next, number + 1)),
+            shot => {
+                let _ = reply.send(shot.and_then(Shot::taken));
+            }
+        }
+    }
+
+    /// Frames stop: every photo is taken as it is. Only one that cannot be
+    /// drawn any more is answered [`WaitEnded::Aborted`].
+    pub(super) fn finish(
+        &mut self,
+        mut shoot: impl FnMut(&Request, Option<&V>, Try) -> Result<Shot<V>>,
+    ) {
+        for (request, reply, begun, _) in std::mem::take(&mut self.0) {
+            let shot = shoot(&request, Some(&begun), Try::Last).and_then(Shot::taken);
+            let _ = reply.send(shot.map_err(|error| {
+                anyhow::Error::new(WaitEnded::Aborted).context(format!("{error:#}"))
+            }));
+        }
     }
 }
 
@@ -541,6 +655,98 @@ mod tests {
         let last = waiting.after_frame(5, Models::Loading, |_| true);
         assert_eq!(replies(&last.capture), ['b']);
         assert!(last.expired.is_empty());
+    }
+
+    /// A try that sees `models`. What it hands on is the camera of the first.
+    fn shoot(models: Models) -> impl Fn(&Request, Option<&u64>, Try) -> Result<Shot<u64>> {
+        move |request, begun, this| {
+            let camera = begun.copied().unwrap_or(request.subjects[0]);
+            Ok(if this.takes(models) {
+                Shot::Taken(vec![camera as u8])
+            } else {
+                Shot::Again(camera)
+            })
+        }
+    }
+
+    fn begin(begun: &mut Begun<u64>, subject: u64, models: Models) -> Answer {
+        let (reply, answer) = mpsc::channel();
+        begun.begin((request(subject), reply), true, shoot(models));
+        answer
+    }
+
+    #[test]
+    fn a_photo_in_the_window_waits_its_tries_for_what_its_camera_needs() {
+        let mut begun = Begun::default();
+        let settled = begin(&mut begun, 7, Models::Settled);
+        assert_eq!(settled.try_recv().unwrap().unwrap(), [7]);
+        assert!(begun.is_empty());
+        for models in [Models::Loading, Models::Waiting] {
+            let answer = begin(&mut begun, 7, models);
+            for _ in 2..TRIES {
+                begun.after_frame(shoot(models));
+                assert!(answer.try_recv().is_err() && !begun.is_empty());
+            }
+            begun.after_frame(shoot(models));
+            assert_eq!(answer.try_recv().unwrap().unwrap(), [7]);
+            assert!(begun.is_empty());
+        }
+        let answer = begin(&mut begun, 7, Models::Loading);
+        begun.after_frame(shoot(Models::Settled));
+        assert_eq!(answer.try_recv().unwrap().unwrap(), [7]);
+    }
+
+    #[test]
+    fn the_wait_for_a_subject_costs_a_photo_none_of_its_tries() {
+        let mut waiting = Waiting::default();
+        let (reply, answer) = mpsc::channel();
+        assert!(waiting.offer(request(7), reply, false).is_none());
+        for _ in 0..200 {
+            let released = waiting.after_frame(HOME, Models::Unknown, |_| false);
+            assert!(released.capture.is_empty() && released.expired.is_empty());
+        }
+        let mut released = waiting.after_frame(HOME, Models::Unknown, |_| true);
+        let mut begun = Begun::default();
+        let photo = released.capture.pop().unwrap();
+        begun.begin(photo, true, shoot(Models::Loading));
+        for _ in 2..TRIES {
+            begun.after_frame(shoot(Models::Loading));
+            assert!(answer.try_recv().is_err());
+        }
+        begun.after_frame(shoot(Models::Loading));
+        assert_eq!(answer.try_recv().unwrap().unwrap(), [7]);
+    }
+
+    #[test]
+    fn a_frame_gives_begun_photos_one_try_in_all() {
+        let mut begun = Begun::default();
+        let first = begin(&mut begun, 7, Models::Loading);
+        let second = begin(&mut begun, 8, Models::Loading);
+        assert_eq!(begun.subjects().collect::<Vec<_>>(), [7, 8]);
+        begun.after_frame(shoot(Models::Settled));
+        assert_eq!(first.try_recv().unwrap().unwrap(), [7]);
+        assert!(second.try_recv().is_err());
+        begun.after_frame(shoot(Models::Settled));
+        assert_eq!(second.try_recv().unwrap().unwrap(), [8]);
+    }
+
+    #[test]
+    fn stopped_frames_take_a_begun_photo_as_it_is() {
+        let mut begun = Begun::default();
+        let (reply, answer) = mpsc::channel();
+        begun.begin((request(7), reply), false, shoot(Models::Loading));
+        assert_eq!(answer.try_recv().unwrap().unwrap(), [7]);
+
+        let answers = [7, 8].map(|guid| begin(&mut begun, guid, Models::Loading));
+        begun.finish(shoot(Models::Loading));
+        assert!(begun.is_empty());
+        for (answer, guid) in answers.iter().zip([7, 8]) {
+            assert_eq!(answer.try_recv().unwrap().unwrap(), [guid]);
+        }
+        let answer = begin(&mut begun, 7, Models::Loading);
+        begun.finish(|_, _, _| anyhow::bail!("no lot"));
+        let error = answer.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&WaitEnded::Aborted));
     }
 
     #[test]

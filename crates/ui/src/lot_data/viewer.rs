@@ -2362,7 +2362,7 @@ pub use created_models::CreatedModel;
 pub use floor_marks::FloorTile;
 pub use indicators::SlotModel;
 pub use near_land::{LandJob, LandPiece};
-pub use photo::{PhotoView, PictureWait};
+pub use photo::{PhotoLeases, PhotoView, PictureWait};
 use picking::Surface;
 pub use picking::{SceneHit, SceneHitKind};
 

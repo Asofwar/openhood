@@ -1,6 +1,6 @@
 //! An off-camera subject must use the already dispatched GPU pose.
 use super::*;
-use crate::saved_scene::SavedSceneRenderer;
+use crate::saved_scene::{photo_queue::Try, SavedSceneRenderer};
 use oh_formats::audio_tuning::name_hash;
 use oh_render::preview::{prepare_mesh, Influence};
 use oh_ui::lot_data::{demo, viewer::open_courtyard};
@@ -82,19 +82,21 @@ fn a_photo_frames_a_posed_offscreen_actor_without_advancing_the_live_view() -> R
     scene.actors.insert(7, actor(guid, skin)?);
     renderer.lots.insert(5, (Default::default(), lot, scene));
     let directions = [(0., 1.); 12];
-    assert!(renderer.capture_photo(5, 1, &[guid], None).is_err());
-    assert!(renderer.capture_photo(5, 0, &[], None).is_err());
-    assert!(renderer.capture_photo(5, 0, &[guid], None).is_err());
+    let last = (None, Try::Last);
+    assert!(renderer.capture_photo(5, 1, &[guid], None, last).is_err());
+    assert!(renderer.capture_photo(5, 0, &[], None, last).is_err());
+    assert!(renderer.capture_photo(5, 0, &[guid], None, last).is_err());
     assert!(renderer
-        .capture_with_table(5, &[guid + 1], &directions, |_| unreachable!())
+        .capture_with_table(5, &[guid + 1], &directions, last, |_| unreachable!())
         .is_err());
-    let image = renderer.capture_with_table(5, &[guid], &directions, |batch| {
+    let shot = renderer.capture_with_table(5, &[guid], &directions, last, |batch| {
         assert_eq!(batch.focus, posed.to_array());
         for eye in batch.eyes {
             assert!((Vec3::from_array(eye).distance(posed) - 10.).abs() < 0.0001);
         }
         Ok(())
     })?;
+    let image = shot.taken()?;
     assert_eq!(image.len(), 512 * 512 * 4);
     let center = (256 * 512 + 256) * 4;
     assert_ne!(&image[center..center + 3], &image[..3]);
