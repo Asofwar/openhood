@@ -82,6 +82,62 @@ fn nonretained_requests_check_camera_range_before_reserving_an_id() -> Result<()
 }
 
 #[test]
+fn nonretained_requests_take_the_range_from_the_view_of_the_player() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount()?;
+    update(|reader| {
+        reader.sound_sources.insert("shot".into(), Source::Deleted);
+    });
+    let at = |x| SavedCameraView {
+        eye: [x, 0., 0.],
+        target: [x, 0., -1.],
+    };
+    let scripts = |x| camera::set_position_and_target(at(x).eye, at(x).target);
+    scripts(0.);
+    camera::tests::publish(Some(at(201.)));
+    assert_eq!(start_object_sound(OWNER, "shot", 0, START), 0);
+    scripts(201.);
+    camera::tests::publish(Some(at(0.)));
+    assert_eq!(start_object_sound(OWNER, "shot", 0, START), 1);
+    camera::tests::publish(None);
+    assert_eq!(start_object_sound(OWNER, "shot", 0, START), 0);
+    Ok(())
+}
+
+#[test]
+fn a_jump_of_the_scripts_takes_the_sound_along_before_the_window_answers() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount()?;
+    update(|reader| {
+        reader.sound_sources.insert("shot".into(), Source::Deleted);
+    });
+    let at = |x| SavedCameraView {
+        eye: [x, 0., 0.],
+        target: [x, 0., -1.],
+    };
+    // A voice at the object is out of reach of who is 50 m away.
+    let hears = || {
+        let spatial = oh_audio::Spatial::new(1., 50., 1., false);
+        let place = crate::object_audio::audio_position([0.; 3]);
+        let readers = READERS.lock().unwrap();
+        !readers
+            .active
+            .as_ref()
+            .unwrap()
+            .sounds
+            .culls(&spatial, place)
+    };
+    camera::set_position_and_target(at(201.).eye, at(201.).target);
+    camera::tests::publish(Some(at(201.)));
+    assert!(!hears());
+    // The window takes the view of the player back only at its next frame.
+    camera::set_position_and_target(at(0.).eye, at(0.).target);
+    assert_eq!(start_object_sound(OWNER, "shot", 0, START), 1);
+    assert!(hears());
+    Ok(())
+}
+
+#[test]
 fn a_sample_the_mixer_cannot_decode_is_refused_once() -> Result<()> {
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
     let failed = |key: &str| {

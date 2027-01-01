@@ -82,6 +82,8 @@ pub(super) fn select_in(reader: &mut Reader, kind: u32) {
     } else if old == super::cas::CONTROLLER {
         reader.applied_camera = None;
     }
+    // CAS has no view of the player.
+    super::place_observers(reader);
 }
 
 pub(crate) fn select(kind: u32) -> i8 {

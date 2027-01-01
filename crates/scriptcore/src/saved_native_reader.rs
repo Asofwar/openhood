@@ -4784,12 +4784,12 @@ fn has_audio(reader: &Reader, owner: u64) -> bool {
 
 #[cfg(native_stubs)]
 fn accepts_transient_sound(reader: &Reader, owner: u64) -> Option<bool> {
-    // This test precedes ID allocation and uses the world camera, even
+    // This test precedes ID allocation and uses the shown camera, even
     // for events that have no distance curve in the mixer.
     let object = reader.world.get(reader.world.handle_for_guid(owner)?)?;
-    if let (Some(camera), Some(_)) = (reader.applied_camera, object.transform) {
+    if let (Some(eye), Some(_)) = (camera::eye(reader), object.transform) {
         let [x, y, z] = reader.world.world_pose(owner)?.position;
-        let [dx, dy, dz] = [x - camera.eye[0], y - camera.eye[1], z - camera.eye[2]];
+        let [dx, dy, dz] = [x - eye[0], y - eye[1], z - eye[2]];
         if dz * dz + dy * dy + dx * dx > 40_000. {
             return Some(false);
         }
