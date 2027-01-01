@@ -2,11 +2,13 @@
 //! while the new one takes over in equal steps. Only the pose changes softly:
 //! events, ends and root motion follow the new clip from its start. A clip
 //! that gives way to a queued one in its last moments still sends its own
-//! events and its end, and carries its owner to its end.
+//! events and its end, and carries its owner to its end. On a track that is
+//! empty the new clip takes over from nothing, and a clip that nothing follows
+//! gives way to nothing: meanwhile the tracks below show through.
 
 use super::root::Step;
 use super::save::Part;
-use super::{Actor, AnimationTracks, ClipAction, SimSampleV1, Track};
+use super::{Actor, AnimationTracks, ClipAction, SimSampleV1, Track, ROUTE_PRIORITY};
 use crate::saved_sacs::{ActiveClip, Change, Turn};
 use oh_dbpf::Tgi;
 use oh_formats::lot::animation::MovingFade;
@@ -30,7 +32,8 @@ pub(super) struct Fade {
     /// of its end.
     pub(super) owes: bool,
     /// What shows of it. Only the pose a walk has left may be of several
-    /// clips, whose weights stay as they were.
+    /// clips, whose weights stay as they were. Empty if the next clip takes
+    /// over from nothing.
     samples: Vec<SimSampleV1>,
     /// How long the clip after this one takes over.
     pub(super) seconds: f32,
@@ -62,6 +65,25 @@ impl Fade {
             seconds,
             share: 0.,
         }
+    }
+
+    /// What `next` takes over from on an empty track. `None` where the
+    /// original does not blend.
+    pub(super) fn nothing(next: &Actor, priority: u32, ticket: &ActiveClip) -> Option<Self> {
+        next.duration?;
+        let seconds = ticket.change.enter;
+        if !(seconds > 0. && seconds.is_finite()) || keeps_body(priority, ticket) {
+            return None;
+        }
+        let fade = Self::new(next, Part::default(), true, SimSampleV1::default(), seconds);
+        Some(Self {
+            samples: Vec::new(),
+            ..fade
+        })
+    }
+
+    pub(super) fn is_nothing(&self) -> bool {
+        self.samples.is_empty()
     }
 
     /// A clip whose last `seconds` the next one shares.
@@ -172,6 +194,12 @@ impl Fade {
     }
 }
 
+/// The track of the whole body never changes to or from nothing on an object
+/// with a state machine. There every clip holds its pose.
+fn keeps_body(priority: u32, ticket: &ActiveClip) -> bool {
+    priority == ROUTE_PRIORITY && ticket.holds_pose
+}
+
 /// Moves the transitions of one track on. Behind one that is over nothing
 /// older shows. Adds to `steps` where the clips on their way out carry their
 /// owner, each by the mask it shows with.
@@ -223,12 +251,14 @@ pub(super) fn publish(fades: &[Fade], samples: &mut Arc<[SimSampleV1]>, priority
 }
 
 impl Track {
+    /// Whether the last clip has ended and does not hold its pose.
+    pub(super) fn emptied(&self) -> bool {
+        (self.ended.as_ref()).is_some_and(|ended| !ended.holds_pose())
+    }
+
     /// How long a clip that takes this track now shares it with the present
     /// one. `None` where the original does not blend.
     fn change_seconds(&self, turn: Turn, next: &Change) -> Option<f32> {
-        if self.route.is_some() || self.random.is_some() {
-            return None;
-        }
         // A clip that has waited for the end starts from the held pose at once.
         let waited = (self.ended.is_some() || self.walked) && turn != Turn::AtOnce;
         (!waited).then_some(next.enter)
@@ -240,7 +270,11 @@ impl Track {
         let (current, queued) = (self.current.as_ref()?, self.queue.front()?);
         let next = queued.actor()?;
         // The way of a pet jump belongs to the playing clip alone.
-        if !self.fades.is_empty() || current.procedural.is_some() || !current.rounds.on_last() {
+        if !self.fades.is_empty()
+            || self.out.is_some()
+            || current.procedural.is_some()
+            || !current.rounds.on_last()
+        {
             return None;
         }
         next.duration?;
@@ -254,21 +288,74 @@ impl Track {
         } else {
             enter.min(leave.unwrap_or(f32::MAX))
         };
-        let left = (current.duration? - current.seconds) / current.speed;
+        let left = current.left()?;
         (left > 0. && left <= shared).then(|| (current.clone(), left))
+    }
+
+    /// Lets a clip that nothing follows die away over its way out, even one
+    /// that holds its pose. Without a track `below` it stays: what shows then
+    /// is not established.
+    pub(super) fn die_away(&mut self, priority: u32, below: bool) {
+        if !below {
+            self.out = None;
+        } else if self.out.is_none() && self.queue.is_empty() && self.fades.is_empty() {
+            self.out = self.way_out(priority);
+        }
+    }
+
+    /// The seconds left of the playing clip, once its way out has begun.
+    fn way_out(&self, priority: u32) -> Option<f32> {
+        let current = self.current.as_ref()?;
+        let ticket = self.sacs.as_deref()?;
+        if !current.rounds.on_last() || keeps_body(priority, ticket) {
+            return None;
+        }
+        let (left, leave) = (current.left()?, ticket.change.leave?);
+        (left > 0. && left <= leave).then_some(left)
     }
 }
 
 impl AnimationTracks {
     /// The clips that go on to show on `priority` below one that starts now.
-    pub(super) fn leave(&mut self, priority: u32, turn: Turn, next: &Change) -> Vec<Fade> {
-        let Some(sample) = self.samples.iter().find(|s| s.priority == priority) else {
-            return Vec::new();
-        };
+    pub(super) fn leave(
+        &mut self,
+        priority: u32,
+        turn: Turn,
+        next: &Actor,
+        ticket: &ActiveClip,
+    ) -> Vec<Fade> {
+        let below = self.samples.iter().any(|s| s.priority < priority);
+        let nothing = || Fade::nothing(next, priority, ticket).filter(|_| below);
+        let sample = self.samples.iter().find(|s| s.priority == priority);
         let Some(track) = self.playback.tracks.get_mut(&priority) else {
-            return Vec::new();
+            let empty = sample.is_none();
+            return nothing().filter(|_| empty).into_iter().collect();
         };
-        let seconds = track.change_seconds(turn, next);
+        if track.route.is_some() || track.random.is_some() {
+            return Vec::new();
+        }
+        let Some(sample) = sample else {
+            return nothing().into_iter().collect();
+        };
+        if let Some(seconds) = track.out {
+            // The new clip takes over from the whole way out.
+            let Some(nothing) = nothing() else {
+                return Vec::new();
+            };
+            let (Some(clip), None) = (&track.current, &track.ended) else {
+                return vec![nothing];
+            };
+            let part = track.sacs.as_deref().map(Part::from).unwrap_or_default();
+            let old = Fade {
+                share: 1. - sample.weight,
+                ..Fade::new(clip, part, false, *sample, seconds)
+            };
+            return vec![old, nothing];
+        }
+        if turn != Turn::AtOnce && track.emptied() {
+            return nothing().into_iter().collect();
+        }
+        let seconds = track.change_seconds(turn, &ticket.change);
         let Some(seconds) = seconds.filter(|&s| s > 0. && s.is_finite()) else {
             return Vec::new();
         };
@@ -309,13 +396,13 @@ impl AnimationTracks {
 
     pub(super) fn fades(&self) -> bool {
         let mut tracks = self.playback.tracks.values();
-        tracks.any(|track| !track.fades.is_empty())
+        tracks.any(|track| track.out.is_some() || !track.fades.is_empty())
     }
 
     /// Leaves in `samples` what the tracks show once their changes are over.
     pub(super) fn settle(&self, samples: &mut Vec<SimSampleV1>) {
         for (&priority, track) in &self.playback.tracks {
-            if track.fades.is_empty() {
+            if track.out.is_none() && track.fades.is_empty() {
                 continue;
             }
             let mut first = true;

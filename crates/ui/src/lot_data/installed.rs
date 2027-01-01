@@ -285,19 +285,19 @@ pub(super) fn read_lot_edit(
             issues.push(format!("Pool water: {error:#}"));
             Default::default()
         });
-    let mut other_floor_heights = BTreeMap::new();
+    let mut other_floors = finishes::GroundFloorGeometry::default();
     let terrain_openings = match read_other_floors(
         &package,
         key,
         &heights,
         ground_id,
         &mut spec,
-        &mut other_floor_heights,
+        &mut other_floors,
     ) {
         Ok((skipped, openings)) => {
             if skipped > 0 {
                 issues.push(format!(
-                    "Skipped {skipped} floor cells with partial coverage or nonplanar heights"
+                    "Skipped {skipped} floor cells with an unknown covering"
                 ));
             }
             openings
@@ -355,7 +355,11 @@ pub(super) fn read_lot_edit(
                 finishes::GroundFloorGeometry::default()
             }
         };
-    ground_floors.elevations.append(&mut other_floor_heights);
+    ground_floors
+        .elevations
+        .append(&mut other_floors.elevations);
+    ground_floors.centers.append(&mut other_floors.centers);
+    ground_floors.mixed.append(&mut other_floors.mixed);
     let mut stairs = stairs::read(
         &package,
         key,
@@ -882,13 +886,18 @@ fn grid_point(point: [f32; 2], size: [u32; 2]) -> Option<[u32; 2]> {
         .then(|| point.map(|coord| coord as u32))
 }
 
+/// Adds the covered floor sectors of every level except the ground.
+///
+/// A sector shows when it has a covering and its bit in the low half of the
+/// cell flag is set. Returns the cells whose covering is unknown and the
+/// openings of the ground.
 fn read_other_floors(
     package: &Package,
     key: Tgi,
     heights: &lot::HeightGrid<'_>,
     ground: u32,
     spec: &mut LotSpec,
-    floor_heights: &mut BTreeMap<u32, [f32; 4]>,
+    geometry: &mut finishes::GroundFloorGeometry,
 ) -> Result<(usize, Vec<bool>)> {
     let raw = resource(
         package,
@@ -912,36 +921,50 @@ fn read_other_floors(
     let mut skipped = 0;
     let openings = ground_openings(&flags, ground)?;
     for level in (0..flags.levels).filter(|&level| level != ground) {
+        let mut corner_heights = Vec::new();
+        // The first flat whole cell sets the level, even without a covering.
         let mut elevation = None;
         for z in 0..flags.size[1] {
             for x in 0..flags.size[0] {
                 let flag = flags.sample(level, x, z).context("missing floor cell")?;
-                if flag == 0x0f {
+                let corners = [[x, z], [x, z + 1], [x + 1, z + 1], [x + 1, z]];
+                let [Some(nw), Some(sw), Some(se), Some(ne)] =
+                    corners.map(|[x, z]| heights.sample(level, x, z))
+                else {
+                    skipped += 1;
+                    continue;
+                };
+                let corners = [nw, sw, se, ne];
+                let whole = flag == u8::MAX && corners == [nw; 4];
+                let on_level = whole && *elevation.get_or_insert(nw) == nw;
+                let pattern = patterns.as_ref().and_then(|grid| grid.sample(level, x, z));
+                // Without a pattern grid only the flag tells where a floor lies.
+                let pieces = pattern.unwrap_or([if flag == 0x0f { 0 } else { u16::MAX }; 4]);
+                let visible: [bool; 4] =
+                    std::array::from_fn(|i| pieces[i] != 0 && (flag >> i) & 1 != 0);
+                if visible == [false; 4] {
                     continue;
                 }
-                let y = heights
-                    .sample(level, x, z)
-                    .context("missing floor elevation")?;
-                let other_corners = [[x + 1, z], [x, z + 1], [x + 1, z + 1]];
-                let alternate_height = elevation.is_some_and(|height| height != y);
-                let pattern = patterns.as_ref().and_then(|grid| grid.sample(level, x, z));
-                let flat = other_corners
-                    .into_iter()
-                    .all(|[x, z]| heights.sample(level, x, z) == Some(y));
-                let authored = matches!(pattern, Some(ids) if ids == [ids[0]; 4]
-                    && palette.as_ref().is_some_and(|items| items.contains_key(&ids[0])));
-                if flag != u8::MAX || !flat || (alternate_height && !authored) {
+                let known = pattern.is_some()
+                    && palette.as_ref().is_some_and(|items| {
+                        (pieces.iter().zip(visible))
+                            .all(|(id, visible)| !visible || items.contains_key(id))
+                    });
+                if !known && !on_level {
                     skipped += 1;
                     continue;
                 }
-                elevation.get_or_insert(y);
-                if pattern == Some([0; 4]) {
-                    continue;
-                }
                 let id = u32::try_from(spec.floors.len())?;
-                if alternate_height {
-                    floor_heights.insert(id, [y; 4]);
+                let nw_se = f64::from(nw) + f64::from(se);
+                let sw_ne = f64::from(sw) + f64::from(ne);
+                let planar = nw_se == sw_ne;
+                if visible != [true; 4] || pieces != [pieces[0]; 4] || !planar {
+                    geometry.mixed.insert(id, visible);
                 }
+                if !planar {
+                    geometry.centers.insert(id, (nw_se.max(sw_ne) * 0.5) as f32);
+                }
+                corner_heights.push((id, corners));
                 spec.floors.push(FloorSpec {
                     id,
                     level,
@@ -953,11 +976,17 @@ fn read_other_floors(
                 });
             }
         }
+        let elevation = elevation.or_else(|| Some(corner_heights.first()?.1[0]));
         if let Some(elevation) = elevation {
             spec.levels.push(LevelSpec {
                 id: level,
                 elevation,
             });
+            geometry.elevations.extend(
+                corner_heights
+                    .into_iter()
+                    .filter(|(_, corners)| *corners != [elevation; 4]),
+            );
         }
     }
     Ok((skipped, openings))
@@ -1634,9 +1663,9 @@ mod tests {
             elevation: 3.,
         }];
         spec.floors.clear();
-        let mut elevations = BTreeMap::new();
+        let mut other = finishes::GroundFloorGeometry::default();
         let (skipped, holes) =
-            read_other_floors(&package, key, &heights, ground, &mut spec, &mut elevations)?;
+            read_other_floors(&package, key, &heights, ground, &mut spec, &mut other)?;
         assert_eq!(skipped, 0);
         assert_eq!(holes, [false; 5]);
         assert_eq!(rendered_level(&spec.levels, -1, -1).unwrap().elevation, 0.);
@@ -1651,26 +1680,112 @@ mod tests {
     }
 
     #[test]
-    fn alternate_flat_floor_requires_an_authored_uniform_pattern() -> Result<()> {
+    fn upper_floor_away_from_its_level_requires_a_known_covering() -> Result<()> {
         let mut spec = crate::lot_data::demo::courtyard();
         spec.size = [5, 1];
         spec.levels.truncate(1);
         spec.floors.clear();
         let (package, key, heights) = two_storeys()?;
         let heights = lot::parse_height_grid(&heights)?;
-        let mut elevations = BTreeMap::new();
-        let (skipped, _) =
-            read_other_floors(&package, key, &heights, 0, &mut spec, &mut elevations)?;
-        assert_eq!(skipped, 3);
+        let mut geometry = finishes::GroundFloorGeometry::default();
+        let (skipped, _) = read_other_floors(&package, key, &heights, 0, &mut spec, &mut geometry)?;
+        assert_eq!(skipped, 1);
         assert_eq!(spec.levels.last().map(|level| level.elevation), Some(3.0));
         assert_eq!(
             spec.floors
                 .iter()
                 .map(|floor| floor.bounds.min)
                 .collect::<Vec<_>>(),
-            [[0, 0], [2, 0]]
+            [[0, 0], [1, 0], [2, 0], [4, 0]]
         );
-        assert_eq!(elevations, BTreeMap::from([(1, [0.75; 4])]));
+        assert_eq!(
+            geometry.elevations,
+            BTreeMap::from([(1, [3., 3., 0.75, 0.75]), (2, [0.75; 4]), (3, [0.75; 4])])
+        );
+        assert_eq!(geometry.mixed, BTreeMap::from([(3, [true; 4])]));
+        assert!(geometry.centers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn upper_floor_sectors_need_a_covering_and_their_low_flag_bit() -> Result<()> {
+        // Patterns and flags of lot 6C11001ADE9027C0 and of Bridgeport.
+        let cells = [
+            (0xff, [0; 4]),
+            (0x0f, [5; 4]),
+            (0xff, [0, 0, 18, 18]),
+            (0xf0, [69; 4]),
+            (0x0f, [0; 4]),
+            (0xff, [8; 4]),
+        ];
+        let read = |cells: &[(u8, [u16; 4])], last: f32| -> Result<_> {
+            let width = cells.len() as u32;
+            let words = |values: [u32; 4]| values.into_iter().flat_map(u32::to_le_bytes).collect();
+            let mut heights: Vec<u8> = words([1, width + 1, 2, 2]);
+            let corners = 2 * (width as usize + 1);
+            let mut upper = vec![3.0f32; corners];
+            upper[corners - 1] = last;
+            heights.extend(vec![0; corners * 4]);
+            heights.extend(upper.into_iter().flat_map(f32::to_le_bytes));
+            let mut flags: Vec<u8> = words([1, width, 1, 2]);
+            flags.extend(vec![u8::MAX; cells.len()]);
+            flags.extend(cells.iter().map(|cell| cell.0));
+            let mut patterns: Vec<u8> = words([1, width + 1, 2, 2]);
+            patterns.extend(vec![0; corners * 8]);
+            for (_, ids) in cells {
+                patterns.extend(ids.iter().chain(&[0; 4]).flat_map(|id| id.to_le_bytes()));
+            }
+            patterns.extend([0; 16]);
+            let ids = [5u32, 8, 18, 69];
+            let mut palette: Vec<u8> = words([4, 0, 0, 0]);
+            palette.extend([0, 4].into_iter().flat_map(u32::to_le_bytes));
+            for id in ids {
+                palette.extend(words([0, 0, id, 1]));
+            }
+            let key: Tgi = "D063545B:00000000:0000000000000001".parse()?;
+            let mut builder = oh_dbpf::PackageWriter::new();
+            for (type_id, group, bytes) in [
+                (types::LOT_GRID, 0x0093_d6a5, &flags),
+                (types::LOT_GRID, 0x0093_deb7, &patterns),
+                (0x0553_ead4, 0x0093_d9d1, &palette),
+            ] {
+                let key = Tgi {
+                    type_id,
+                    group,
+                    ..key
+                };
+                builder.add(key, bytes, false)?;
+            }
+            let package = Package::from_bytes(builder.finish()?)?;
+            let heights = lot::parse_height_grid(&heights)?;
+            let mut spec = crate::lot_data::demo::courtyard();
+            spec.size = [width, 1];
+            spec.levels.truncate(1);
+            spec.floors.clear();
+            let mut geometry = finishes::GroundFloorGeometry::default();
+            let (skipped, _) =
+                read_other_floors(&package, key, &heights, 0, &mut spec, &mut geometry)?;
+            assert_eq!(skipped, 0);
+            let tiles: Vec<_> = spec.floors.iter().map(|f| f.bounds.min[0]).collect();
+            Ok((tiles, spec.levels[1].elevation, geometry))
+        };
+        let (tiles, elevation, geometry) = read(&cells, 2.995)?;
+        assert_eq!(tiles, [1, 2, 5]);
+        assert_eq!(elevation, 3.);
+        assert_eq!(
+            geometry.mixed,
+            BTreeMap::from([(1, [false, false, true, true]), (2, [true; 4])])
+        );
+        assert_eq!(
+            geometry.elevations,
+            BTreeMap::from([(2, [3., 3., 2.995, 3.])])
+        );
+        assert_eq!(geometry.centers, BTreeMap::from([(2, 3.)]));
+
+        // A level of such cells alone still has an elevation.
+        let (tiles, elevation, geometry) = read(&cells[1..2], 3.)?;
+        assert_eq!((tiles, elevation), (vec![0], 3.));
+        assert!(geometry.elevations.is_empty() && geometry.mixed.is_empty());
         Ok(())
     }
 
