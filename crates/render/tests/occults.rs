@@ -477,3 +477,45 @@ fn the_skin_of_a_portrait_knows_what_covers_it() -> Result<()> {
     assert_eq!(covered(CLEAR, false)?, [[255; 4], color]);
     Ok(())
 }
+
+/// The warm light of a picture tints bare skin and nothing that covers it.
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn a_portrait_warms_bare_skin_only() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let view = front()?;
+    let shows = |over, skin| -> Result<[[u8; 4]; 2]> {
+        let mut mesh = fixture.actor([0.5; 2], SKIN, over, skin)?;
+        let draw = |mesh: &GpuMesh| {
+            let target = RenderTarget::new(&fixture.device, [1; 2]);
+            let models = [(mesh, None)];
+            fixture.preview.draw_group_portrait(
+                &fixture.device,
+                &fixture.queue,
+                &target,
+                &models,
+                &view,
+            )?;
+            fixture.read(target.color.texture())
+        };
+        let plain = draw(&mesh)?;
+        let program = PortraitProgram::warm_skin();
+        fixture
+            .preview
+            .set_portrait_effect(&fixture.device, &mut mesh, 0, &program, None)?;
+        Ok([plain, draw(&mesh)?])
+    };
+    let [plain, warm] = shows(CLEAR, true)?;
+    let tinted = |i: usize, tint: f32| {
+        let linear = (f32::from(plain[i]) / 255.).powf(2.2) * tint;
+        (linear.powf(1. / 2.2) * 255.).round() as u8
+    };
+    let expected = [tinted(0, 1.12), tinted(1, 0.96), tinted(2, 0.92), 255];
+    assert_ne!(plain, warm);
+    assert_close(warm, expected);
+    for (over, skin) in [(CLOTH, true), (CLEAR, false)] {
+        let [plain, warm] = shows(over, skin)?;
+        assert_eq!(plain, warm);
+    }
+    Ok(())
+}

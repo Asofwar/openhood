@@ -298,6 +298,7 @@ impl Scene {
             if let Some((state, shaders)) = look {
                 let style = occult::Style {
                     state: *state,
+                    warm: warm(request.kind, request.camera),
                     shaders,
                 };
                 style.apply(mesh, profile, &view, vfs, gpu, preview)?;
@@ -313,9 +314,32 @@ impl Scene {
     }
 }
 
+/// Whether the light of a picture warms the skin. Families, Sims with an
+/// object and the prom keep the plain skin of the world, except for the prom
+/// picture with a horse.
+fn warm(kind: u32, camera: u32) -> bool {
+    match kind {
+        2 | 7 => false,
+        5 => camera == name_hash("EquestrianPicture"),
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn families_the_prom_and_sims_with_objects_keep_plain_skin() {
+        for kind in [2, 5, 7] {
+            assert!(!warm(kind, 0), "{kind}");
+        }
+        for kind in [6, 8, 9, 10] {
+            assert!(warm(kind, 0), "{kind}");
+        }
+        let horse = name_hash("EquestrianPicture");
+        assert!(warm(5, horse) && !warm(7, horse));
+    }
 
     #[test]
     fn explicit_camera_uses_its_eye_and_direction_even_for_an_off_center_group() -> Result<()> {
