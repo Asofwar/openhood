@@ -173,6 +173,7 @@ public static class SavedTaskStackTests
         ContinuesDelegateInvocations();
         ContinuesWordOfEarlierSave();
         RejectsUnsupportedFrames();
+        ReadsEachBodyOnce();
         return 0;
     }
 
@@ -417,6 +418,26 @@ public static class SavedTaskStackTests
         var extraEvaluation = new[] { new SavedTaskFrame(wait, WordAfter(wait, "Sleep"), null, values, new object[] { 1 }) };
         Require(SavedTaskStack.Create(extraEvaluation, Original, out reason) == null && reason.Contains("evaluation"),
             "an evaluation stack of another depth is rejected: " + reason);
+    }
+
+    private static void ReadsEachBodyOnce()
+    {
+        const BindingFlags Hidden = BindingFlags.Static | BindingFlags.NonPublic;
+        var plan = typeof(SavedTaskStack).GetNestedType("Plan", BindingFlags.NonPublic);
+        var methods = new[] { typeof(StackFixture.Walker), typeof(StackFixture.Runner) }
+            .SelectMany(type => type.GetMethods(BindingFlags.Instance | BindingFlags.Static
+                | BindingFlags.Public | BindingFlags.DeclaredOnly)).ToArray();
+        foreach (var method in methods)
+        {
+            var arguments = new object[] { method.GetMethodBody().GetILAsByteArray(), 0, method };
+            var first = plan.GetMethod("Read", Hidden).Invoke(null, arguments);
+            Require(ReferenceEquals(plan.GetMethod("Read", Hidden).Invoke(null, arguments), first),
+                "the body of " + method.Name + " is read once");
+            var offsets = ((System.Collections.IEnumerable)first).Cast<object>()
+                .Select(op => (int)op.GetType().GetField("Offset", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(op));
+            Require(offsets.SequenceEqual(Original(method).Body.Instructions.Select(instruction => instruction.Offset)),
+                "the kept instructions of " + method.Name + " are its own");
+        }
     }
 
     private static MethodDefinition Original(MethodBase method)

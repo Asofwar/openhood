@@ -76,6 +76,14 @@ impl Input {
     pub(in crate::windows) fn open_combo(&self) -> Option<u32> {
         self.popup.as_ref().map(|p| p.owner)
     }
+
+    /// The combo box whose list, opened by a press, has this outer window.
+    pub(in crate::windows) fn list_owner(&self, frame: u32) -> Option<u32> {
+        self.popup
+            .as_ref()
+            .filter(|p| p.frame == frame && !p.on_hover)
+            .map(|p| p.owner)
+    }
 }
 
 impl WindowRegistry {
@@ -478,6 +486,11 @@ impl Router<'_> {
             return false;
         }
         if w.flags & 2 == 0 {
+            drop(r);
+            // A choice may have disabled its own combo box before this release.
+            if event.kind == UP {
+                self.release(MOUSE, handle);
+            }
             return true;
         }
         let regions = image_frame::combo_regions(w);
@@ -578,6 +591,16 @@ impl Router<'_> {
                 return true;
             };
             let row = p.row_at(&r, point);
+            if input.kind == DOWN && !hover {
+                drop(r);
+                self.close_combo(row);
+                // The release belongs to the combo box, not to the control
+                // that was under the list. A script may have taken the mouse.
+                if self.slot(MOUSE).capture.is_none() {
+                    self.capture(MOUSE, Some(owner), false);
+                }
+                return true;
+            }
             let r = &mut *r;
             let p = r.input.popup.as_mut().unwrap();
             let tooltip = if hover && row != p.hot { row } else { None };
