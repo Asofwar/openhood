@@ -1,6 +1,9 @@
 //! Staged, keyed edits of the lot's structure. This keeps the graph, tile
 //! grids and their key ordinals in one snapshot throughout undo and redo.
 
+mod basement;
+#[cfg(test)]
+mod basement_tests;
 mod floors;
 mod levels;
 #[cfg(test)]
@@ -371,6 +374,8 @@ pub(super) struct Workspace {
     package: Arc<Package>,
     added: Option<levels::Added>,
     basin: pools::Basin,
+    /// The basement tiles by level that the edit dug or filled.
+    dug: BTreeSet<(i32, [u32; 2])>,
     pub(super) plot: LotPlacement,
     pub(super) size: [u32; 2],
     pub(super) levels: [i32; 2],
@@ -448,6 +453,7 @@ impl Workspace {
             package,
             added: None,
             basin: Default::default(),
+            dug: BTreeSet::new(),
             plot,
             size: desc.dimensions,
             levels: desc.level_range,
@@ -590,6 +596,7 @@ impl Workspace {
 
     pub(super) fn finish(mut self) -> Result<Option<Change>> {
         self.finish_pools()?;
+        self.finish_basement()?;
         if !self.walls.is_empty() {
             self.finish_walls()?;
         }

@@ -213,7 +213,17 @@ impl Workspace {
     ) -> Result<()> {
         ensure!(level < 0, "basement level");
         let index = u32::try_from(-1i64 - i64::from(level))?;
-        let data = self.stream(floors::basement_mask_key(self.lot))?;
+        let key = floors::basement_mask_key(self.lot);
+        if !self.streams.contains_key(&key) && bytes(&self.package, key)?.is_none() {
+            // The lots of the first worlds are older than basements.
+            if !enabled {
+                return Ok(());
+            }
+            let header = [1, self.size[0], self.size[1], 0];
+            let mask = header.iter().flat_map(|n: &u32| n.to_le_bytes()).collect();
+            self.streams.insert(key, mask);
+        }
+        let data = self.stream(key)?;
         let [width, depth, layers] = FloorMask::parse_basement(data)?.dimensions();
         if index >= layers {
             if !enabled {
@@ -228,10 +238,15 @@ impl Workspace {
             data.resize(16 + size, 0);
         }
         let offset = 16 + cell([width, depth, index + 1], at, index)?;
+        let was_dug = data[offset] & 15 != 0;
         if enabled {
             data[offset] |= 15;
         } else {
             data[offset] &= !15;
+        }
+        // An older edit may have left only the mark of a tile dug again.
+        if enabled || was_dug {
+            self.dug.insert((level, at));
         }
         Ok(())
     }

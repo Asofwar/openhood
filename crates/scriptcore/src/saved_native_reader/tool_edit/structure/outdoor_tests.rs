@@ -6,10 +6,10 @@ use super::*;
 use crate::{save_handles::position_is_outside_on_lot, saved_native_reader::TEST_WORLD};
 
 /// A house without a style of an automatic roof.
-const HOUSE: u64 = 0x6C11_001B_A3DC_4EF0;
-const SIDE: i32 = 4;
+pub(super) const HOUSE: u64 = 0x6C11_001B_A3DC_4EF0;
+pub(super) const SIDE: i32 = 4;
 
-fn in_town(test: impl FnOnce(&Arc<Package>) -> Result<()>) -> Result<()> {
+pub(super) fn in_town(test: impl FnOnce(&Arc<Package>) -> Result<()>) -> Result<()> {
     extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
         std::ptr::null_mut()
     }
@@ -32,7 +32,7 @@ fn listed(package: &Package, lot: u64) -> Result<Vec<u8>> {
     bytes(package, lot::rooms::classification_key(lot))?.context("no list of rooms")
 }
 
-fn work(package: &Arc<Package>) -> Result<Workspace> {
+pub(super) fn work(package: &Arc<Package>) -> Result<Workspace> {
     let raw = bytes(
         package,
         Tgi {
@@ -46,10 +46,10 @@ fn work(package: &Arc<Package>) -> Result<Workspace> {
 }
 
 /// The room of every quarter of the box, or `None` if it has several.
-fn room(package: &Package, [x, z]: [i32; 2], level: i32) -> Result<Option<i16>> {
+pub(super) fn room(package: &Package, [x, z]: [i32; 2], layer: i32) -> Result<Option<i16>> {
     let raw = bytes(package, lot::rooms::resource_key(HOUSE))?.context("no rooms")?;
     let grid = lot::rooms::parse(&raw)?;
-    let layer = u32::try_from(level)?;
+    let layer = u32::try_from(layer)?;
     let mut ids = (0..SIDE * SIDE * 4).map(|part| {
         let [tile, sector] = [part / 4, part % 4];
         let tile = [x + tile / SIDE, z + tile % SIDE];

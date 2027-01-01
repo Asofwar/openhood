@@ -309,7 +309,7 @@ fn a_pool_or_a_basement_brings_its_level_to_a_flat_lot() {
         let below = |place| stand_on(place, [3.5; 2], -1).is_some();
         let place = places.find(|&place| !below(place)).unwrap();
         editing(place.lot, true);
-        for (used, cost) in [(pool, 16. * price(deck)), (cellar, 0.)] {
+        for (used, cost) in [(pool, 16. * price(deck)), (cellar, 16. * 25.)] {
             scripts::family(Some(RICH));
             preview::show(&used.ctrl().gesture(place)).unwrap();
             assert_eq!(preview::lift(place.lot), 0);

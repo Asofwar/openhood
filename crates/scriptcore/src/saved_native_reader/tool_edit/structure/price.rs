@@ -6,9 +6,12 @@
 
 use super::{bytes, lot, types, BTreeMap, Change, Context, Result, Tgi};
 use crate::{
-    catalog_products::lists, route_search::height::foundation::deck_bytes,
-    save_handles::WALL_QUERY_GRAPH_GROUP, save_resource_scope,
-    saved_native_reader::lot_state::worth::structure::stair_steps, user_tools::funds,
+    catalog_products::lists,
+    route_search::height::foundation::deck_bytes,
+    save_handles::WALL_QUERY_GRAPH_GROUP,
+    save_resource_scope,
+    saved_native_reader::lot_state::{land, worth::structure::stair_steps},
+    user_tools::funds,
 };
 use oh_formats::{catalog_foundation, catalog_wall, lot::floors};
 
@@ -106,7 +109,7 @@ impl Change {
         if self.touches(types::LOT_ROOF) {
             sum += self.roofs(&part)?;
         }
-        Ok(sum + self.decks(cost)? + self.floors(named, cost)?)
+        Ok(sum + self.basements()? + self.decks(cost)? + self.floors(named, cost)?)
     }
 
     /// The product under a number of the key table. Zero stands for none.
@@ -185,6 +188,27 @@ impl Change {
         }
         let price = |&(area, key): &(f32, u16)| area * cost(key);
         Ok(parts(roofs, RETURNED, price, |_, _| 0.))
+    }
+
+    /// Digging has a rate of its own, and the floor comes on top of it.
+    fn basements(&self) -> Result<f32> {
+        let key = floors::basement_mask_key(self.lot);
+        if !self.streams.iter().any(|stream| stream.key == key) {
+            return Ok(0.);
+        }
+        let [old, new] = self.versions(key)?;
+        // The mask of a new level has no older layer to compare with.
+        let old = grid(&old).iter().copied().chain(std::iter::repeat(0));
+        let (mut dug, mut filled) = (0, 0);
+        for (old, &new) in old.zip(grid(&new)) {
+            dug += (new & !old & 15).count_ones();
+            filled += (old & !new & 15).count_ones();
+        }
+        let rate = land::basement_rate().unwrap_or_else(|| {
+            funds::unknown(None, "basement");
+            0.
+        });
+        Ok((dug as f32 - filled as f32 * RETURNED) * rate * SECTOR)
     }
 
     /// A deck that takes the place of another returns the whole price of it.

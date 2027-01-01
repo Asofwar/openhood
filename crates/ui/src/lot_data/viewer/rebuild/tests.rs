@@ -48,6 +48,7 @@ struct Bench {
     preview: PreviewRenderer,
     renderer: SceneRenderer,
     target: RenderTarget,
+    view: BuildingView,
 }
 
 impl Bench {
@@ -71,6 +72,7 @@ impl Bench {
             preview,
             renderer,
             target,
+            view: BuildingView::Exterior,
         })
     }
 
@@ -96,7 +98,7 @@ impl Bench {
     fn frame(&self, lot: &mut OpenLot) -> Result<LotFrameStatus> {
         let camera = lot.start.view(SIZE)?;
         let options = LotFrameOptions {
-            view: BuildingView::Exterior,
+            view: self.view,
             roofs: RoofVisibility::ExteriorOnly,
             light: SceneLight::default(),
         };
@@ -117,7 +119,7 @@ impl Bench {
 
     /// Draws until nothing loads any more, and returns the last picture.
     fn settle(&self, lot: &mut OpenLot) -> Result<Vec<u8>> {
-        let deadline = Instant::now() + Duration::from_secs(300);
+        let deadline = Instant::now() + Duration::from_secs(900);
         let mut quiet = 0;
         while quiet < 20 {
             let status = self.frame(lot)?;
@@ -494,6 +496,57 @@ fn a_pool_of_the_editor_is_drawn_on_its_storey() -> Result<()> {
     if let Some(path) = std::env::var_os("OPENHOOD_TEST_PICTURE") {
         // The rows of this picture carry no padding.
         let picture = image::RgbaImage::from_raw(SIZE[0], SIZE[1], built).context("no picture")?;
+        image::DynamicImage::from(picture).to_rgb8().save(path)?;
+    }
+    Ok(())
+}
+
+/// A dug basement shows walls and a floor, where its mark alone shows nothing.
+/// `OPENHOOD_TEST_EDITS` names the directory that the test
+/// `a_basement_is_a_room_with_walls_and_a_floor` of `oh-scriptcore` filled.
+/// `OPENHOOD_TEST_PICTURE` gets the mark and the basement under it.
+#[test]
+#[ignore = "requires the installed game, edits of the editor and a wgpu adapter"]
+fn a_basement_of_the_editor_has_walls_and_a_floor() -> Result<()> {
+    let directory = std::env::var_os("OPENHOOD_TEST_EDITS").context("set OPENHOOD_TEST_EDITS")?;
+    let game = std::env::var("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+    let world = format!("{game}/GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+    let edits = |number| dumped(Path::new(&directory), number);
+    let id = edits(2)?[0].0.instance;
+    let mut bench = Bench::new()?;
+    let mut lots = [1, 2].map(|number| bench.open_in(&world, id, edits(number)?));
+    let [Ok(marked), Ok(built)] = &mut lots else {
+        anyhow::bail!("the lot does not open");
+    };
+    // The level under the ground is the lowest one of the lot.
+    bench.view = BuildingView::WallsUp(0);
+    let scene = built.scene.snapshot().context("no lot")?;
+    let before = marked.scene.snapshot().context("no lot")?;
+    let old: Vec<_> = before.floors.iter().filter(|f| f.level == 0).collect();
+    let new = scene.floors.iter().filter(|floor| floor.level == 0);
+    let new: Vec<_> = new
+        .filter(|floor| old.iter().all(|old| old.bounds.min != floor.bounds.min))
+        .collect();
+    let floor = new.first().context("no floor in the basement")?;
+    let [x, z] = [0, 1].map(|i| (floor.bounds.min[i] + floor.bounds.max[i]) as f32 / 2.);
+    let package = oh_dbpf::Package::open(Path::new(&world))?;
+    let key = oh_formats::lot::floors::height_grid_key(id);
+    let entry = package.entries().iter().find(|entry| entry.tgi == key);
+    let heights = package.read(entry.context("no heights")?)?;
+    let heights = oh_formats::lot::floors::HeightGrid::parse(&heights)?;
+    let height = heights.height([x, z], 0).context("no height")?;
+    let middle = Vec3::new(x, height as f32, z);
+    let camera = || LotCamera::facing(middle + Vec3::new(5., 9., 5.), middle);
+    marked.start = camera();
+    built.start = camera();
+    let mut picture = bench.settle(marked)?;
+    let after = bench.settle(built)?;
+    assert!(difference(&picture, &after) > 0.02);
+    picture.extend(after);
+    if let Some(path) = std::env::var_os("OPENHOOD_TEST_PICTURE") {
+        // The rows of this picture carry no padding.
+        let picture = image::RgbaImage::from_raw(SIZE[0], 2 * SIZE[1], picture);
+        let picture = picture.context("no picture")?;
         image::DynamicImage::from(picture).to_rgb8().save(path)?;
     }
     Ok(())

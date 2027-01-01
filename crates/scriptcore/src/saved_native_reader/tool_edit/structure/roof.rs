@@ -333,6 +333,7 @@ mod tests {
             package,
             added: None,
             basin: Default::default(),
+            dug: Default::default(),
             plot: plot.placement(),
             size: [12; 2],
             levels: [0, 2],

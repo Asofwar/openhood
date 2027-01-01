@@ -51,7 +51,7 @@ fn bottom_of(product: i32) -> Result<Tgi> {
 /// The sectors of a layer by tile.
 type Cells = BTreeMap<[u32; 2], u8>;
 
-/// What an edit does by itself around new and old water.
+/// What an edit does by itself around new and old water and basements.
 #[derive(Default)]
 pub(super) struct Basin {
     /// The covering that it laid on the bottom, by product and layer.
@@ -62,9 +62,20 @@ pub(super) struct Basin {
     bare: BTreeMap<u32, Cells>,
     /// The products of the walls that it put up.
     walls: BTreeSet<Tgi>,
+    /// The covering on the bottom of a new basement, which is paid for.
+    lined: BTreeMap<(Tgi, u32), Cells>,
 }
 
 impl Basin {
+    pub(super) fn lay(&mut self, covering: Tgi, layer: u32, at: [u32; 2], sectors: u8) {
+        let cells = self.lined.entry((covering, layer)).or_default();
+        *cells.entry(at).or_default() |= sectors;
+    }
+
+    pub(super) fn strip(&mut self, layer: u32, at: [u32; 2], sectors: u8) {
+        *self.bare.entry(layer).or_default().entry(at).or_default() |= sectors;
+    }
+
     /// The part of the price of the coverings that nobody pays or gets back.
     pub(super) fn free(&self, returned: f32, cost: impl Fn(Tgi) -> f32) -> f32 {
         let sectors = |cells: &Cells| cells.values().map(|mask| mask.count_ones()).sum::<u32>();
@@ -78,7 +89,7 @@ impl Basin {
 
 impl super::Change {
     /// The first designs of the coverings on the bottom and the sides of new
-    /// water, which the grids do not name.
+    /// water or of a new basement, which the grids do not name.
     pub(in super::super) fn basin_paint(&self) -> Result<Option<Paint>> {
         let mut edges = Vec::new();
         if !self.basin.walls.is_empty() {
@@ -106,7 +117,7 @@ impl super::Change {
                 }
             }
         }
-        let laid = self.basin.laid.iter();
+        let laid = self.basin.laid.iter().chain(&self.basin.lined);
         let bare = self.basin.bare.iter();
         let floors = laid
             .map(|(&(key, layer), cells)| (layer, cells, key))
@@ -116,7 +127,9 @@ impl super::Change {
             return Ok(None);
         }
         let paint = swap::first_designs(self.lot, &floors, &edges);
-        Ok(Some(paint.context("a covering of the pool has no design")?))
+        Ok(Some(paint.context(
+            "a covering of the pool or basement has no design",
+        )?))
     }
 }
 
@@ -222,13 +235,6 @@ impl Workspace {
         if before == after {
             return Ok(());
         }
-        let graph = self.key(types::LOT_WALL, WALL_QUERY_GRAPH_GROUP);
-        let graph = lot::parse_walls(&bytes(&self.package, graph)?.context("missing wall graph")?)?;
-        let attributes = self.key(types::LOT_WALL_ATTRIBUTES, 0x002f_dacf);
-        let attributes = bytes(&self.package, attributes)?.context("missing wall attributes")?;
-        let attributes = lot::parse_wall_edge_attributes(&attributes)?;
-        let keys = lot::parse_key_table(&self.key_data)?.keys;
-
         let layers: BTreeSet<u32> = before.keys().chain(after.keys()).copied().collect();
         for layer in layers {
             let level = self.levels[0] + i32::try_from(layer)?;
@@ -237,17 +243,7 @@ impl Workspace {
             if old == new {
                 continue;
             }
-            // Every wall that stands on this level and its product.
-            let mut standing = BTreeMap::<rooms::Edge, Option<Tgi>>::new();
-            for edge in &graph.edges {
-                let ends = edge.vertices.map(|id| &graph.vertices[&id]);
-                if ends.iter().all(|end| end.floor == level) {
-                    let [a, b] = ends.map(|end| end.position.map(|n| (2. * n).round() as i32));
-                    let row = attributes.get(&edge.id);
-                    let product = row.and_then(|row| keys.get(&row.metadata)).copied();
-                    standing.insert(rooms::ordered(a, b), product);
-                }
-            }
+            let standing = self.standing(level)?;
             let [old, new] = [old, new].map(|area| edges(&area));
             for (&ends, &product) in &old {
                 let wall = wall_around(product)?;
@@ -314,8 +310,7 @@ impl Workspace {
                 }
                 self.floor(at, level, bit, None)?;
                 self.no_slab(at, layer, bit)?;
-                let cells = self.basin.bare.entry(layer).or_default();
-                *cells.entry(at).or_default() |= bit;
+                self.basin.strip(layer, at, bit);
             }
         }
         Ok(())

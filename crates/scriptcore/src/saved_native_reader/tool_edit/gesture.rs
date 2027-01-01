@@ -235,8 +235,8 @@ impl Gesture {
             return Ok(false);
         };
         let paint = change.basin_paint().unwrap_or_else(|error| {
-            // The pool is there without its designs too.
-            eprintln!("Cannot paint the new pool. {error:#}");
+            // The edit is there without its designs too.
+            eprintln!("Cannot paint the new pool or basement. {error:#}");
             None
         });
         let Some(paid) = funds::charge(self.end, |cost| change.price(self.returned(), cost)) else {
