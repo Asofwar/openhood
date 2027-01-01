@@ -20,11 +20,43 @@ pub struct TerrainPaintLayer<'a> {
     pub coverage: &'a [u8],
 }
 
+/// The shader parameters of world ground without local layers.
+pub(super) struct WorldOnlyParameters {
+    lot: Buffer,
+    land: Buffer,
+}
+
+impl WorldOnlyParameters {
+    pub(super) fn new(device: &Device) -> Self {
+        let buffer = |label, values: [f32; 4]| {
+            device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::bytes_of(&values),
+                usage: BufferUsages::UNIFORM,
+            })
+        };
+        Self {
+            lot: buffer("Unpainted lot terrain parameters", [0.; 4]),
+            // The negative mask scale lights the land by the normal maps of its chunks.
+            land: buffer("World land terrain parameters", [-1., 0., 0., 0.]),
+        }
+    }
+}
+
+/// World ground without local layers.
+#[derive(Clone)]
+struct WorldOnlyBindings {
+    /// On the lot itself, which keeps the normals of its vertices.
+    lot: BindGroup,
+    /// On the land beyond the lots.
+    land: BindGroup,
+}
+
 /// The paint of a terrain mesh on the GPU. A copy shares its textures.
 #[derive(Clone)]
 pub struct TerrainPaintGpu {
     pub(super) binding: BindGroup,
-    world_only_binding: Option<BindGroup>,
+    world_only: Option<WorldOnlyBindings>,
     pub(super) world_context: bool,
     pub(super) world: bool,
     pub(super) light_maps: bool,
@@ -67,13 +99,23 @@ impl TerrainPaintGpu {
     }
 
     pub(super) fn world_only(&self) -> Option<Self> {
-        let binding = self.world_only_binding.clone()?;
+        let binding = self.world_only.as_ref()?.land.clone();
         Some(Self {
             binding,
             world_context: true,
             bytes: 0,
             ..self.clone()
         })
+    }
+
+    /// Leaves only the world ground on the lot.
+    /// Returns false if the paint has no world ground.
+    pub(super) fn clear_local_layers(&mut self) -> bool {
+        let Some(bindings) = &self.world_only else {
+            return false;
+        };
+        self.binding = bindings.lot.clone();
+        true
     }
 }
 
@@ -167,7 +209,7 @@ pub(super) fn bind_far_tile(
     });
     Ok(TerrainPaintGpu {
         binding,
-        world_only_binding: None,
+        world_only: None,
         world_context: true,
         world: true,
         light_maps: tile.light_map,
@@ -459,7 +501,7 @@ impl TerrainPaintGpu {
 pub(super) fn upload(
     gpu: (&Device, &Queue),
     layout: &BindGroupLayout,
-    world_only_parameters: &Buffer,
+    world_only_parameters: &WorldOnlyParameters,
     layers: &[TerrainPaintLayer<'_>],
     mask_size: [u32; 2],
     (world, far, lights, normals): (
@@ -479,22 +521,22 @@ pub(super) fn upload(
     let left = budget - local.bytes;
     let ground = world_terrain::upload(device, queue, world, far, lights, normals, left)?;
     let binding = local.bind(device, layout, "Terrain paint", &local.parameters, &ground);
-    let world_only_binding = world.is_some().then(|| {
-        if layers.is_empty() {
-            binding.clone()
-        } else {
-            local.bind(
-                device,
-                layout,
+    let world_only = world.is_some().then(|| {
+        let bind = |label, parameters| local.bind(device, layout, label, parameters, &ground);
+        WorldOnlyBindings {
+            lot: bind(
                 "World terrain paint without local layers",
-                world_only_parameters,
-                &ground,
-            )
+                &world_only_parameters.lot,
+            ),
+            land: bind(
+                "World terrain paint beyond the lots",
+                &world_only_parameters.land,
+            ),
         }
     });
     Ok(TerrainPaintGpu {
         binding,
-        world_only_binding,
+        world_only,
         world_context: false,
         world: world.is_some(),
         light_maps: lights.is_some(),

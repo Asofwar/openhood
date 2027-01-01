@@ -1331,6 +1331,119 @@ fn far_world_normal_map_lights_only_unpainted_far_terrain() -> anyhow::Result<()
 
 #[test]
 #[ignore = "requires a local wgpu adapter"]
+fn near_world_normal_map_lights_the_land_but_not_the_lot() -> anyhow::Result<()> {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
+    let instance = wgpu::Instance::new(descriptor);
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let gpu = (&device, &queue);
+    let preview = PreviewRenderer::new(&device, &queue);
+    let renderer = SceneRenderer::new(
+        &device,
+        &preview,
+        CascadeSettings {
+            resolution: 64,
+            ..Default::default()
+        },
+    )?;
+    let target = RenderTarget::new(&device, [33; 2]);
+    let terrain = TerrainGrid::new([1; 2], 8.0, &[0.0; 4])?.mesh(1)?;
+    let gray = [192, 192, 192, 255];
+    let base = preview.upload_images(&device, &queue, &[solid_texture(1, gray)]);
+    let colors = [vec![solid_texture(2, gray), solid_texture(1, gray)]];
+    let masks = [[0, 128, 128, 128].repeat(256 * 256)];
+    let world = WorldTerrainPaint {
+        origin: [64., 64.],
+        axes: [[1., 0.], [0., 1.]],
+        detail: 1.,
+        colors: &colors,
+        chunks: &[WorldTerrainChunk {
+            origin: [0, 0],
+            layers: &[0],
+            masks: &masks,
+        }],
+    };
+    let far = WorldTerrainPaint {
+        chunks: &[WorldTerrainChunk {
+            origin: [0, 0],
+            layers: &[0],
+            masks: &[],
+        }],
+        ..world
+    };
+    // No coverage: the lot has a local layer and still shows the world ground.
+    let painted = [TerrainPaintLayer {
+        mips: &colors[0],
+        coverage: &[0; 4],
+    }];
+    let camera = CameraView::look_at([4., 8., 4.], [4., 0., 4.], 1.0, [0.1, 100.])?;
+    let draw = |mesh: &GpuMesh| -> anyhow::Result<[u8; 4]> {
+        let scene = SceneBatches {
+            surfaces: &[StaticBatch { mesh, parts: None }],
+            objects: None,
+        };
+        let light = SceneLight {
+            toward_light: [1., 0., 0.],
+            shadows: false,
+            timestamps: false,
+        };
+        renderer.draw(gpu, &preview, &target, &camera, &scene, light)?;
+        Ok(support::read_texture(&device, &queue, target.color.texture())?[16 * 33 + 16])
+    };
+    // The land, the lot, and the lot after a demolition.
+    let render = |layers: &[TerrainPaintLayer<'_>],
+                  normal: Option<[u8; 4]>|
+     -> anyhow::Result<[[u8; 4]; 3]> {
+        let maps = normal.map(|rgba| [vec![solid_texture(2, rgba)]]);
+        let normals = maps.as_ref().map(|normals| WorldTerrainNormalMaps {
+            normals,
+            origins: &[[0, 0]],
+        });
+        let mut lot = preview.upload(&device, &terrain, &base, &[Some(0)])?;
+        preview.set_world_terrain_paint_with_maps(
+            gpu,
+            &mut lot,
+            layers,
+            [2; 2],
+            (&world, Some(&far), None, normals.as_ref()),
+            2 * 1024 * 1024,
+        )?;
+        lot.set_world_terrain_near_chunks(&queue, 1);
+        let mut land = preview.upload(&device, &terrain, &base, &[Some(0)])?;
+        anyhow::ensure!(land.inherit_world_terrain(&lot), "the lot has world ground");
+        let before = draw(&lot)?;
+        lot.restore_ground_cells(&device, &terrain)?;
+        Ok([draw(&land)?, before, draw(&lot)?])
+    };
+    for layers in [&painted[..], &[]] {
+        let [unmapped_land, ..] = render(layers, None)?;
+        let [flat_land, flat_lot, flat_restored] = render(layers, Some([32, 128, 217, 128]))?;
+        let [tilted_land, tilted_lot, tilted_restored] = render(layers, Some([32, 128, 217, 230]))?;
+        assert!(
+            tilted_land[0] > flat_land[0].saturating_add(35),
+            "the land should turn toward the sun, got {flat_land:?} and {tilted_land:?}"
+        );
+        assert_eq!(
+            unmapped_land, flat_lot,
+            "land without a map keeps its vertex normals"
+        );
+        assert_eq!(flat_lot, tilted_lot, "the lot must ignore the normal map");
+        assert_eq!(
+            (flat_restored, tilted_restored),
+            (flat_lot, flat_lot),
+            "the lot must ignore the normal map after a demolition"
+        );
+    }
+    if let Some(error) = pollster::block_on(validation.pop()) {
+        anyhow::bail!("near world normal map GPU validation: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
 fn far_world_light_map_alpha_attenuates_direct_light_with_vertex_distance() -> anyhow::Result<()> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
