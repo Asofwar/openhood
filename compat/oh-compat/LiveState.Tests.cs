@@ -29,6 +29,7 @@ public static class LiveStateTests
         VerifyFrameDriver();
         VerifyBuildAndBuy();
         VerifyStandingPause();
+        VerifyPlayObstacle();
         return 0;
     }
 
@@ -96,6 +97,26 @@ public static class LiveStateTests
         Observe(state, 91752);
         Require(log.Count == 6 && log[5].Contains("state ToMainMenu"), "name the main state: " + log[5]);
         Reset();
+    }
+
+    private static void VerifyPlayObstacle()
+    {
+        Reset();
+        object state = NewState(new List<string>());
+        var read = state.GetType().GetMethod("PlayObstacle", Instance);
+        Func<long> obstacle = () => (long)read.Invoke(state, null);
+        Require(obstacle() == 0, "a household is played");
+        Sims3.UI.LoadingScreenController.Instance = new Sims3.UI.LoadingScreenController();
+        Require(obstacle() == 1, "a world loads");
+        Sims3.UI.LoadingScreenController.Instance = null;
+        Sims3.UI.GameEntry.MiniLoad.Loading = true;
+        Require(obstacle() == 1, "a chosen household loads");
+        PlumbBob.SelectedActor = null;
+        Require(obstacle() == 1, "a loading screen comes first");
+        Sims3.UI.GameEntry.MiniLoad.Loading = false;
+        Require(obstacle() == 2, "no household is active");
+        Reset();
+        Require(obstacle() == 0, "the household is back");
     }
 
     private static void VerifyTraceSurvivesFailures()
@@ -593,6 +614,22 @@ namespace Sims3.UI
     public sealed class PlainWindow
     {
         public void Listen() { UIManager.Register(6, () => GetHashCode()); }
+    }
+}
+
+namespace Sims3.UI
+{
+    public sealed class LoadingScreenController
+    {
+        public static LoadingScreenController Instance { get; set; }
+    }
+}
+
+namespace Sims3.UI.GameEntry
+{
+    public static class MiniLoad
+    {
+        public static bool Loading { get; set; }
     }
 }
 

@@ -112,6 +112,10 @@ impl<S: Scripts> WindowDriver for Linked<S> {
         }
         self.scripts.ended()
     }
+
+    fn play_obstacle(&mut self) -> Result<i64> {
+        self.scripts.play_obstacle()
+    }
 }
 
 #[cfg(test)]
@@ -153,6 +157,10 @@ mod tests {
 
         fn ended(&mut self) -> Result<bool> {
             Ok(self.steps >= 3 && self.surface.lot != 0)
+        }
+
+        fn play_obstacle(&mut self) -> Result<i64> {
+            Ok(self.steps)
         }
     }
 
@@ -202,6 +210,16 @@ mod tests {
         assert_eq!(note, "\"Menu\"");
         std::fs::write(folder.path().join("leave"), [])?;
         assert!(game.ended()?);
+        Ok(())
+    }
+
+    #[test]
+    fn the_script_hears_what_keeps_the_game_from_being_played() -> Result<()> {
+        let (mut game, _folder) = linked(7, None)?;
+        game.advance(-1)?;
+        // As the window calls it, through a reference.
+        let mut driver = &mut game;
+        assert_eq!(WindowDriver::play_obstacle(&mut driver)?, 1);
         Ok(())
     }
 
