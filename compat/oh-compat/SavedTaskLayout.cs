@@ -26,6 +26,8 @@ namespace OpenHood.Compat
                 name = ModuleDefinition.ReadModule(stream).Assembly.Name.Name;
             lock (sync)
                 images[name] = image;
+            // Outside the lock: a layout being built holds its own lock and waits for this one.
+            MintLayout.Forget();
         }
 
         internal static byte[] OriginalImage(string name)

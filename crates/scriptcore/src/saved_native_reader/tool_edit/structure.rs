@@ -3,6 +3,8 @@
 
 mod floors;
 mod levels;
+#[cfg(test)]
+mod outdoor_tests;
 pub(in crate::saved_native_reader) mod platforms;
 pub(in crate::saved_native_reader) mod pools;
 mod posts;
@@ -18,7 +20,9 @@ use crate::{
     route_search::height::foundation::deck_bytes,
     save_resource_scope,
     saved_native_reader::{
-        display_level, motion, record_unimplemented_in, rooms::features, routes::built_lots,
+        display_level, motion, record_unimplemented_in,
+        rooms::{exterior, features},
+        routes::built_lots,
     },
     user_tools::funds,
 };
@@ -559,6 +563,31 @@ impl Workspace {
             .context("missing staged resource")
     }
 
+    /// Lists the outdoor rooms anew after an edit of what can cover a room.
+    fn update_outdoors(&mut self) -> Result<()> {
+        let covers = [
+            lot::rooms::resource_key(self.lot),
+            lot::floors::floor_mask_key(self.lot),
+            lot::floors::floor_pattern_key(self.lot),
+            lot::floors::deck_foundation_key(self.lot),
+            lot::pools::resource_key(self.lot),
+            self.key(types::LOT_ROOF, 0),
+        ];
+        if !covers.iter().any(|key| self.streams.contains_key(key)) {
+            return Ok(());
+        }
+        let edits = self.streams.iter();
+        let edited = self
+            .package
+            .with_overlay(edits.map(|(&key, after)| (key, Some(after.clone()))))?;
+        // The edit itself stays possible on a lot that cannot be read in full.
+        match exterior::update(&edited, self.lot) {
+            Ok(list) => self.streams.extend(list),
+            Err(error) => eprintln!("Cannot list the outdoor rooms of a lot: {error:#}"),
+        }
+        Ok(())
+    }
+
     pub(super) fn finish(mut self) -> Result<Option<Change>> {
         self.finish_pools()?;
         if !self.walls.is_empty() {
@@ -583,6 +612,7 @@ impl Workspace {
             table.extend(tail);
             self.streams.insert(key, table);
         }
+        self.update_outdoors()?;
         let mut streams = Vec::new();
         // The mask of a basement may be older than its level.
         let basement = lot::floors::basement_mask_key(self.lot);

@@ -9,6 +9,8 @@ pub(crate) mod design;
 #[cfg(native_stubs)]
 mod door_sight;
 pub(crate) mod entrance;
+#[cfg(native_stubs)]
+pub(in crate::saved_native_reader) mod exterior;
 pub(crate) mod features;
 mod finishes;
 mod information;

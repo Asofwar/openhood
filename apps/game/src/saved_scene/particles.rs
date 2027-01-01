@@ -1176,6 +1176,46 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_on_the_ground_is_drawn_without_a_known_light() -> Result<()> {
+        extern "C" fn ground(
+            visitor: Option<oh_scriptcore::particle_frame::ParticleVisitorV4>,
+            context: *mut c_void,
+        ) -> isize {
+            let pixels = [255; 4];
+            let mut base = sprite(&pixels);
+            base.mode = 0xc3;
+            let packet = ParticlePacketV4 {
+                base: ParticlePacketV3 {
+                    base: ParticlePacketV2 {
+                        base,
+                        velocity: [0.; 3],
+                        velocity_stretch: 0.,
+                        align_mode: 0,
+                        emitter_axes: [[0.; 3]; 2],
+                    },
+                    attached_to: 0,
+                },
+                ribbon: 1,
+                quad: RibbonQuad {
+                    corners: [[0., 0., 0.], [0., 0., 1.], [1., 0., 0.], [1., 0., 1.]],
+                    colors: [[1.; 4]; 4],
+                },
+            };
+            visitor.unwrap()(context, &packet);
+            1
+        }
+        let frame = Frame::read(Reader::V4(ground), 1, false, projection(), &|at, _| {
+            Some(at)
+        })?
+        .context("missing ground frame")?;
+        assert_eq!((frame.sprites.len(), frame.unsupported), (1, 0));
+        let strip = &frame.sprites[0];
+        assert_eq!(strip.blend, ParticleBlend::Cutout);
+        assert!(strip.light.is_none() && strip.ribbon.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn v2_projects_velocity_and_rotates_the_local_frame_without_translation() -> Result<()> {
         let pixels = [255; 4];
         let mut packet = ParticlePacketV2 {
