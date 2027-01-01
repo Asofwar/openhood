@@ -151,10 +151,16 @@ pub(super) fn advance(reader: &mut Reader, dt: f32, delta: [f32; 2]) -> (bool, O
     if state.locked || dt <= 0. || !dt.is_finite() || idle {
         return (false, None);
     }
+    // The way to or from the map does not give way to the player. An input would
+    // end its curve and leave the eye at the height where it is. What the player
+    // does on the way does not roll on after it either.
+    if reader.camera_transition.changes_mode() {
+        reader.camera_controls.motion.rate = [0.; 3];
+        return (false, None);
+    }
     let fresh = motion.fresh(delta);
     let left = super::take_player_view(reader);
-    // The way to or from the map does not give way to the player.
-    let travels = reader.camera_travel.is_some() && !reader.camera_transition.changes_mode();
+    let travels = reader.camera_travel.is_some();
     if travels && fresh != [false; 2] {
         super::take_player_orbit(reader);
     }
