@@ -42,10 +42,10 @@ fn portrait_surface(input: VertexOutput, @builtin(front_facing) front: bool) -> 
     t[3] = view;
     switch style {
         case 1u: {
-            t[0] = uv;
+            t[0] = vec4(sim_map(input.uv), 0., 1.);
             t[1] = normal;
             t[2] = view;
-            t[6] = view;
+            t[6] = vec4(mirrored_gaze(posed_forward(input), normalize(input.normal)), 0.);
         }
         case 3u: {
             t[2] = vec4(input.uv * portrait.noise.xy + portrait.noise.zw, 0., 1.);
@@ -98,8 +98,15 @@ fn portrait_surface(input: VertexOutput, @builtin(front_facing) front: bool) -> 
                     v = textureSampleLevel(portrait_probe, diffuse_sampler, a.xyz, 0.);
                 } else if (ins.w & 1u) == 0u && style == 3u {
                     v = textureSampleLevel(portrait_pattern, diffuse_sampler, a.xy, 0.);
+                } else if style == 1u {
+                    // The picture here is that of the face alone.
+                    v = textureSampleLevel(diffuse, diffuse_sampler, input.uv, 0.);
                 } else {
                     v = textureSampleLevel(diffuse, diffuse_sampler, a.xy, 0.);
+                    if style == 0u && portrait.noise.x != 0. {
+                        // What covers the skin has a map of its own.
+                        v.w = textureSampleLevel(portrait_pattern, diffuse_sampler, a.xy, 0.).r;
+                    }
                 }
             }
             case 88u: { v = select(c, b, a >= vec4(0.)); }

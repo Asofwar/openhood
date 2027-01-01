@@ -64,6 +64,15 @@ impl Placement {
         true
     }
 
+    /// Whether the placement already stands as the node asks.
+    fn shows(&self, node: &CreatedPlacement) -> bool {
+        self.native_id == Some(node.guid)
+            && self.key == node.key
+            && self.scale == node.scale
+            && self.pose() == (node.position, node.yaw, node.tilt, node.level, node.in_room)
+            && self.allow_hiding == node.allow_hiding
+    }
+
     fn update_meteor(&mut self, pose: Option<(f32, Mat3)>) {
         if let Some((scale, basis)) = pose {
             // Scaling happens after model selection. Keep the original size for LOD.
@@ -118,7 +127,21 @@ impl LotObjects {
         // The plants of a group come in the order of the file, then those that
         // joined it in play, which have no placement there.
         let mut numbers = BTreeMap::new();
+        // The plants of a group follow each other, and a town has thousands
+        // that are no placements of this lot.
+        let mut last = None;
         for node in nodes {
+            let (_, has_placement) = *last.insert(
+                last.filter(|&(guid, _)| guid == node.guid)
+                    .unwrap_or_else(|| {
+                        let first = (node.guid, 0);
+                        (node.guid, self.authored_indices.contains_key(&first))
+                    }),
+            );
+            if !has_placement {
+                created.push(node);
+                continue;
+            }
             let number = numbers.entry(node.guid).or_insert(0);
             let key = (node.guid, *number);
             *number += 1;
@@ -131,7 +154,7 @@ impl LotObjects {
                     self.wall_objects.place(p.id, p.key, p.stand());
                 }
             } else {
-                created.push(*node);
+                created.push(node);
             }
         }
         for (index, origin) in previous {
@@ -145,29 +168,30 @@ impl LotObjects {
             .map(|p| p.id)
             .max()
             .unwrap_or(0);
-        self.live_parents.extend(
-            (nodes.iter()).filter_map(|node| Some((base.checked_add(node.handle)?, node.parent))),
-        );
+        // No saved parent has one of these IDs, so only a parent has to be kept.
+        self.live_parents.extend(nodes.iter().filter_map(|node| {
+            let parent = node.parent?;
+            Some((base.checked_add(node.handle)?, Some(parent)))
+        }));
+        // While the same nodes are listed, only those that changed are placed
+        // again. The shader clock does not invalidate geometry or LOD leases.
         if nodes.len() == self.created_count
-            && self.placements[authored..]
-                .iter()
-                .zip(nodes)
-                .all(|(p, node)| {
-                    p.native_id == Some(node.guid)
-                        && p.id.checked_sub(base) == Some(node.handle)
-                        && p.key == node.key
-                        && p.position == node.position
-                        && p.scale == node.scale
-                        && p.yaw == node.yaw
-                        && p.tilt == node.tilt
-                        && p.level == node.level
-                        && p.in_room == node.in_room
-                        && p.allow_hiding == node.allow_hiding
-                })
+            && (self.placements[authored..].iter().zip(nodes))
+                .all(|(p, node)| p.id.checked_sub(base) == Some(node.handle))
         {
-            // Advancing the shader clock does not invalidate geometry or LOD leases.
-            for (placement, node) in self.placements[authored..].iter_mut().zip(nodes) {
-                placement.update_meteor(node.meteor);
+            let mut new_model = false;
+            for (index, node) in (authored..).zip(nodes) {
+                let placement = &mut self.placements[index];
+                if placement.shows(node) {
+                    placement.update_meteor(node.meteor);
+                    continue;
+                }
+                new_model |= placement.key != node.key;
+                let before = placement.clone();
+                self.placements[index] = self.place_created(before.id, node, Some(before));
+            }
+            if new_model {
+                self.release_models();
             }
             return Ok(self.placements.len());
         }
@@ -190,51 +214,69 @@ impl LotObjects {
         for node in nodes {
             let id = base + node.handle;
             let before = previous.remove(&id);
-            let lod = (before.as_ref())
-                .filter(|p| p.key == node.key)
-                .and_then(|p| p.lod);
-            let rug = self.rugs.1.get(&node.guid).copied().unwrap_or(0);
-            let mut placement = Placement {
-                native_id: Some(node.guid),
-                allow_hiding: node.allow_hiding,
-                id,
-                level: node.level,
-                in_room: node.in_room,
-                light_generation: None,
-                lamps: Vec::new(),
-                key: node.key,
-                position: node.position,
-                scale: node.scale,
-                yaw: node.yaw,
-                tilt: node.tilt,
-                rug,
-                transform: placement_instance(node.position, node.scale, node.yaw, node.tilt)
-                    .with_rug_layer(rug),
-                lod,
-                diffuse: None,
-            };
-            placement.update_meteor(node.meteor);
-            let stands = |p: &Placement| (p.pose(), p.scale);
-            let moved = before.map(|p| stands(&p)) != Some(stands(&placement));
-            if let Some(product) = node.catalog.filter(|_| moved) {
-                self.wall_objects.place(id, product, placement.stand());
-            }
+            let placement = self.place_created(id, node, before);
             self.placements.push(placement);
         }
         for id in previous.into_keys() {
             self.wall_objects.unplace(id);
         }
         self.created_count = nodes.len();
-        let retained = self
-            .placements
-            .iter()
+        self.release_models();
+        Ok(self.placements.len())
+    }
+
+    /// The placement of a created node. One that did not change keeps its
+    /// light and lamps while others move.
+    fn place_created(
+        &mut self,
+        id: u32,
+        node: &CreatedPlacement,
+        mut before: Option<Placement>,
+    ) -> Placement {
+        if let Some(mut placement) = before.take_if(|p| p.shows(node)) {
+            placement.update_meteor(node.meteor);
+            return placement;
+        }
+        let lod = (before.as_ref())
+            .filter(|p| p.key == node.key)
+            .and_then(|p| p.lod);
+        let rug = self.rugs.1.get(&node.guid).copied().unwrap_or(0);
+        let mut placement = Placement {
+            native_id: Some(node.guid),
+            allow_hiding: node.allow_hiding,
+            id,
+            level: node.level,
+            in_room: node.in_room,
+            light_generation: None,
+            lamps: Vec::new(),
+            key: node.key,
+            position: node.position,
+            scale: node.scale,
+            yaw: node.yaw,
+            tilt: node.tilt,
+            rug,
+            transform: placement_instance(node.position, node.scale, node.yaw, node.tilt)
+                .with_rug_layer(rug),
+            lod,
+            diffuse: None,
+        };
+        placement.update_meteor(node.meteor);
+        let stands = |p: &Placement| (p.pose(), p.scale);
+        let moved = before.map(|p| stands(&p)) != Some(stands(&placement));
+        if let Some(product) = node.catalog.filter(|_| moved) {
+            self.wall_objects.place(id, product, placement.stand());
+        }
+        placement
+    }
+
+    /// Drops the models that no placement uses any more.
+    fn release_models(&mut self) {
+        let retained = (self.placements.iter())
             .map(|p| p.key)
             .collect::<BTreeSet<_>>();
         self.models.retain(|key, _| retained.contains(key));
-        Ok(self.placements.len())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::super::{Behind, Contact, Fills, WallObjects};
@@ -389,6 +431,57 @@ mod tests {
         assert_eq!(objects.set_created_models(&[])?, count);
         assert_eq!(objects.placements[0].position, original.position);
         assert_eq!(objects.placements[0].yaw, original.yaw);
+        Ok(())
+    }
+
+    #[test]
+    fn a_created_model_that_stays_keeps_its_light_while_another_moves() -> Result<()> {
+        let lot = crate::lot_data::demo::courtyard();
+        let mut objects = LotObjects::new(&lot, 50.)?;
+        let first = objects.placements.len();
+        let tree = CreatedPlacement {
+            guid: 8,
+            handle: 4,
+            key: lot.objects[0].model.0,
+            catalog: None,
+            parent: None,
+            position: Vec3::new(12., 2., 14.),
+            scale: 1.,
+            yaw: 0.6,
+            tilt: None,
+            level: lot.levels[0].id,
+            in_room: false,
+            allow_hiding: false,
+            meteor: None,
+        };
+        let car = |x| CreatedPlacement {
+            guid: 9,
+            handle: 5,
+            position: Vec3::new(x, 2., 20.),
+            ..tree
+        };
+        objects.set_created_models(&[car(1.), tree])?;
+        let mut show = |nodes: &[CreatedPlacement]| -> Result<Vec<_>> {
+            for placement in &mut objects.placements[first..] {
+                placement.light_generation = Some(7);
+            }
+            objects.set_created_models(nodes)?;
+            Ok((objects.placements[first..].iter())
+                .map(|p| (p.native_id, p.position, p.light_generation))
+                .collect())
+        };
+        let lit = (Some(8), tree.position, Some(7));
+        // Only the car looks for its lamps again.
+        let moved = (Some(9), car(2.).position, None);
+        assert_eq!(show(&[car(2.), tree])?, [moved, lit]);
+        // Neither does one that leaves the list change the light of the tree.
+        assert_eq!(show(&[tree])?, [lit]);
+        // A tree that changed itself does not keep its light.
+        let inside = CreatedPlacement {
+            in_room: true,
+            ..tree
+        };
+        assert_eq!(show(&[inside])?, [(Some(8), tree.position, None)]);
         Ok(())
     }
 
