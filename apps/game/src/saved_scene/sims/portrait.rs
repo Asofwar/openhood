@@ -586,6 +586,9 @@ impl Scene {
         let shaders = std::mem::take(&mut model.shaders);
         let style = occult::Style {
             state: u32::from_le_bytes([low, high, flags, 0]),
+            // The original leaves some parts of Create a Sim without the tint
+            // by a rule that is not known yet, so none of them has it here.
+            warm: cas_view(request.camera).is_none(),
             shaders: &shaders,
         };
         let (actor, mut mesh, _) = pipelines.bind(key.instance, model, &colors, gpu, preview)?;
@@ -650,8 +653,8 @@ fn profile(age_gender: u32) -> &'static str {
     }
 }
 
-/// Draws the model of a Sim on a lot, for a dead one with the look of its
-/// ghost. The model has its own look back afterwards.
+/// Draws the model of a Sim on a lot with the warm skin of a portrait, or for
+/// a dead one with the look of its ghost. The model has its own look back afterwards.
 fn draw(
     request: &Request,
     actor: &Actor,
@@ -662,10 +665,15 @@ fn draw(
     preview: &PreviewRenderer,
 ) -> Result<Vec<u8>> {
     let target = RenderTarget::new(gpu.0, request.extent);
-    let dressed = ghost(request.pose).map_or(Ok(()), |kind| {
-        let style = occult::Style::ghost(kind, &actor.shaders);
-        style.apply(mesh, profile(request.age_gender), view, vfs, gpu, preview)
-    });
+    let style = match ghost(request.pose) {
+        Some(kind) => occult::Style::ghost(kind, &actor.shaders),
+        None => occult::Style {
+            state: 0,
+            warm: true,
+            shaders: &actor.shaders,
+        },
+    };
+    let dressed = style.apply(mesh, profile(request.age_gender), view, vfs, gpu, preview);
     let drawn =
         dressed.and_then(|()| preview.draw_portrait(gpu.0, gpu.1, &target, mesh, skin, view));
     mesh.clear_portrait_effects();
