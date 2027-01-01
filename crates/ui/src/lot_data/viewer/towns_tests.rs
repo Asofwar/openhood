@@ -16,10 +16,6 @@ use super::{
     wgpu, BuildingView, LotFrameStatus,
 };
 
-/// France paints with an image that no installed package holds. Its lots keep
-/// the baked ground and say so.
-const ABSENT_IMAGE: &str = "00B2D882:08000000:EA629B2614D3E631";
-
 /// Draws until every model is there, for five minutes at most.
 fn settle(stage: &mut Stage, pose: [[f32; 3]; 2]) -> Result<LotFrameStatus> {
     let begin = Instant::now();
@@ -129,7 +125,6 @@ fn every_town_has_its_land_its_streets_and_sharp_ground() -> Result<()> {
             if ["world", "World", "Local paint"]
                 .iter()
                 .any(|word| kind.contains(word))
-                && !issue.ends_with(ABSENT_IMAGE)
             {
                 wrong.push(format!("{name} {lot:016X}: {issue}"));
             }

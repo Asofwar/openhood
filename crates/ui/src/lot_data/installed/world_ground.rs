@@ -204,6 +204,19 @@ fn key(type_id: u32) -> Tgi {
     }
 }
 
+/// Whether a layer above the base names a texture that no package holds. The
+/// original then draws the other layers as usual.
+fn is_absent(vfs: &Vfs, position: usize, texture: Tgi) -> bool {
+    position > 0 && vfs.find(&texture).is_none()
+}
+
+/// Writes the "no paint" value into the channel of one layer.
+fn clear_layer(masks: &mut [Vec<u8>], position: usize) {
+    for pixel in masks[position / 4].as_chunks_mut::<4>().0 {
+        pixel[position % 4] = 128;
+    }
+}
+
 /// Projects the installed close-range, neutral-weather diffuse terrain into lot UV space.
 ///
 /// Unsupported world settings or resources return an error so callers can use `baked_color`.
@@ -224,11 +237,15 @@ pub fn close_color(
     } = read_close_world(ground, None)?;
     let mut images = BTreeMap::new();
     for chunk in chunks.values() {
-        for &ordinal in &chunk.layers {
+        for (position, &ordinal) in chunk.layers.iter().enumerate() {
+            let texture = textures[usize::from(ordinal)];
+            if is_absent(vfs, position, texture) {
+                continue;
+            }
             if let std::collections::btree_map::Entry::Vacant(entry) = images.entry(ordinal) {
                 entry.insert(paint_mip::read_world(
                     vfs,
-                    textures[usize::from(ordinal)],
+                    texture,
                     lot_size,
                     output_size,
                     DEFAULT_TERRAIN_TILE_SCALE,
@@ -259,7 +276,9 @@ pub fn close_color(
                 if mask <= -1. {
                     continue;
                 }
-                let image = &images[ordinal];
+                let Some(image) = images.get(ordinal) else {
+                    continue;
+                };
                 let diffuse = sample_paint(&image.base, image.blend.as_ref(), uv, &linear);
                 let alpha = (4. * (diffuse.w + mask)).clamp(0., 1.);
                 color = color.lerp(diffuse.truncate(), alpha);
@@ -290,8 +309,15 @@ pub fn camera_paint(vfs: &Vfs, ground: &WorldGround, budget: usize) -> Result<Ca
     let mut camera_chunks = Vec::with_capacity(chunks.len());
     for ((x, z), chunk) in chunks {
         let mut layers = Vec::with_capacity(chunk.layers.len());
-        for &ordinal in &chunk.layers {
+        let mut absent = Vec::new();
+        for (position, &ordinal) in chunk.layers.iter().enumerate() {
             let key = textures[usize::from(ordinal)];
+            if is_absent(vfs, position, key) {
+                // The masks stay packed by position: the layer keeps its place without paint.
+                absent.push(position);
+                layers.push(layers[0]);
+                continue;
+            }
             let index = match color_indices.entry(key) {
                 std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
@@ -307,12 +333,15 @@ pub fn camera_paint(vfs: &Vfs, ground: &WorldGround, budget: usize) -> Result<Ca
             };
             layers.push(index);
         }
-        let masks = chunk
+        let mut masks: Vec<_> = chunk
             .masks
             .into_iter()
             .zip(layers.chunks(4))
             .map(|(mask, group)| mask.into_rgba(group.len()))
             .collect();
+        for position in absent {
+            clear_layer(&mut masks, position);
+        }
         camera_chunks.push(CameraPaintChunk {
             origin: [x * CHUNK, z * CHUNK],
             layers,
@@ -1232,6 +1261,14 @@ mod tests {
     }
 
     #[test]
+    fn a_layer_without_a_texture_loses_only_its_own_mask_channel() {
+        let mut masks = vec![vec![1, 2, 3, 4, 5, 6, 7, 8]; 2];
+        clear_layer(&mut masks, 5);
+        assert_eq!(masks[0], [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(masks[1], [1, 128, 3, 4, 5, 128, 7, 8]);
+    }
+
+    #[test]
     fn distant_world_origins_validate_complete_grid_and_ignore_table_order() -> Result<()> {
         let mut records: Vec<_> = (0..64)
             .rev()
@@ -1571,6 +1608,61 @@ mod tests {
         wrong_world.world = world.with_file_name("Unselected World.world");
         assert!(close_color(&vfs, &wrong_world, description.dimensions, size).is_err());
         assert!(baked_color(&wrong_world, description.dimensions, size).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with World Adventures"]
+    fn installed_france_keeps_its_ground_sharp_without_an_absent_texture() -> Result<()> {
+        let game = PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?,
+        );
+        let world = game.join("EP1/GameData/Shared/NonPackaged/Worlds/France.world");
+        let package = Package::open(&world)?;
+        let descriptor =
+            super::super::resource(&package, "D063545B:00000000:B128002B8A0AC650".parse()?)?;
+        let description = lot::parse_description(&descriptor)?;
+        let mut ground = read(&package, &description, &world)?;
+        let base = game.join("GameData/Shared/Packages");
+        let vfs = Vfs::new(vec![
+            Source::new(base.join("FullBuild0.package"), 0),
+            Source::new(base.join("FullBuild2.package"), 1),
+            Source::new(base.join("DeltaBuild0.package"), 2),
+            Source::new(
+                game.join("EP1/GameData/Shared/Packages/FullBuildep1.package"),
+                3,
+            ),
+        ])?;
+        let size = [64; 2];
+        let close = close_color(&vfs, &ground, description.dimensions, size)?;
+        let baked = baked_color(&ground, description.dimensions, size)?;
+        assert_ne!(close.data, baked.data);
+
+        // The texture of ordinal 6 is in no installed package.
+        ground.mask_origin = [1024, 768];
+        ground.mask_size = [CHUNK; 2];
+        let paint = camera_paint(&vfs, &ground, 128 << 20)?;
+        let [chunk] = paint.chunks.as_slice() else {
+            anyhow::bail!("expected one chunk");
+        };
+        assert_eq!(chunk.layers.len(), 8);
+        assert_eq!(chunk.layers[4], chunk.layers[0]);
+        assert_eq!(paint.colors.len(), 7);
+        for (plane, mask) in chunk.masks.iter().enumerate() {
+            let native = read_mask(&package, 4, 3, plane, 4)?.into_rgba(4);
+            for (mask, native) in mask
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(native.as_chunks::<4>().0)
+            {
+                let mut expected = *native;
+                if plane == 1 {
+                    expected[0] = 128;
+                }
+                assert_eq!(*mask, expected);
+            }
+        }
         Ok(())
     }
 }
