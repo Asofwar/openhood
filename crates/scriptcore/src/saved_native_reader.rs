@@ -425,9 +425,14 @@ pub(crate) struct Reader {
     /// The lamps of other lots round the lot last asked for.
     #[cfg(native_stubs)]
     near_lites: Option<scene_entry::NearLites>,
+    #[cfg(native_stubs)]
+    ground_lites: Option<scene_entry::GroundLites>,
     /// Whether a light resource has lights and not only occluders.
     #[cfg(native_stubs)]
     shining: std::cell::RefCell<HashMap<Tgi, bool>>,
+    /// Whether a light resource has a light for the ground.
+    #[cfg(native_stubs)]
+    grounding: std::cell::RefCell<HashMap<Tgi, bool>>,
     /// Native objects that remain alive after losing their script binding.
     #[cfg(native_stubs)]
     disabled_scripts: HashSet<u64>,
@@ -1105,7 +1110,11 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             near_lites: None,
             #[cfg(native_stubs)]
+            ground_lites: None,
+            #[cfg(native_stubs)]
             shining: Default::default(),
+            #[cfg(native_stubs)]
+            grounding: Default::default(),
             #[cfg(native_stubs)]
             disabled_scripts: HashSet::new(),
             #[cfg(native_stubs)]
@@ -1346,6 +1355,7 @@ impl SavedNativeReader {
             reader.lites = lites.filter_map(|o| Some((o.guid, o.lite?))).collect();
             reader.lot_lites = Default::default();
             reader.near_lites = None;
+            reader.ground_lites = None;
             let buildings = objects.iter().filter(|o| scene_entry::is_building(o));
             reader.buildings = buildings.map(|o| o.guid).collect();
         }

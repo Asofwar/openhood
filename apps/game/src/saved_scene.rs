@@ -147,6 +147,7 @@ struct LiveSceneSources {
     slot_models: oh_scriptcore::model_frame::VisitSlotModelsV1,
     lot_lights: oh_scriptcore::model_frame::VisitLotLightsV1,
     near_lights: oh_scriptcore::model_frame::VisitLotLightsV1,
+    ground_lights: oh_scriptcore::model_frame::VisitLotLightsV1,
     particle_jet: oh_scriptcore::model_frame::GetParticleJetV1,
     floor_marks: VisitFloorMarksV1,
     particles: particles::Source,
@@ -336,6 +337,7 @@ impl LiveSceneSources {
             slot_models: created_models::load_slots(library)?,
             lot_lights: created_models::load_lights(library)?,
             near_lights: created_models::load_near_lights(library)?,
+            ground_lights: created_models::load_ground_lights(library)?,
             particle_jet,
             floor_marks,
             particles,
@@ -2210,6 +2212,8 @@ impl SavedSceneRenderer {
                 eprintln!("ROOM_LIGHTS lights={} rooms={rooms}", lights.len());
             }
             let mut town = created_models::read_lights(sources.lot_lights, 0)?;
+            let others = created_models::read_lights(sources.ground_lights, lot_id)?;
+            lot.set_ground_lights(&[&town[..], &others].concat());
             town.extend(created_models::read_lights(sources.near_lights, lot_id)?);
             if let Some(shining) = lot.set_town_lights(&town) {
                 eprintln!("TOWN_LIGHTS lamps={} lights={shining}", town.len());
