@@ -323,8 +323,9 @@ fn follow(t: &mut AnimationTracks, id: u64, turn: Turn, change: Change) {
 }
 
 #[test]
-fn a_clip_takes_over_from_the_whole_pose_a_walk_has_left_behind() {
-    let (mut t, pose) = walked([21, 22]);
+fn a_clip_takes_over_from_the_whole_pose_a_walk_has_left_behind() -> anyhow::Result<()> {
+    let _world: World = clips()?;
+    let (mut t, pose) = walked([1, 2]);
     follow(&mut t, 11, NOW, enter(0.25));
     // The picture does not change with the request.
     assert_eq!(t.samples[0].weight, 0.);
@@ -342,6 +343,7 @@ fn a_clip_takes_over_from_the_whole_pose_a_walk_has_left_behind() {
     t.advance(0.125);
     assert_eq!(weights(&t), [1.]);
     assert!(t.playback.tracks[&ROUTE_PRIORITY].fades.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -356,13 +358,15 @@ fn a_clip_that_waits_or_has_no_length_starts_at_once_after_a_walk() {
 
 /// A walk that begins again in the middle of the change takes the track.
 #[test]
-fn a_new_walk_ends_the_change_from_the_last_one() {
-    let (mut t, pose) = walked([21, 22]);
+fn a_new_walk_ends_the_change_from_the_last_one() -> anyhow::Result<()> {
+    let _world: World = clips()?;
+    let (mut t, pose) = walked([1, 2]);
     follow(&mut t, 11, NOW, enter(0.25));
     t.advance(0.125);
     t.route_samples(2, &pose);
     t.advance(0.125);
     assert_eq!(t.samples[..], pose);
+    Ok(())
 }
 
 /// A save has room for one clip that leaves: the one that shows most.
