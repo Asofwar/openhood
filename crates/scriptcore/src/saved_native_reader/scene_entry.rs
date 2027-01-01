@@ -28,6 +28,8 @@ pub(crate) struct Receivers {
     pub(crate) model_flags: u32,
     /// The light resource that the model names.
     pub(crate) lite: Option<oh_dbpf::Tgi>,
+    /// Views of other lots show the object too: see [`kept_afar`].
+    pub(crate) stays_afar: bool,
 }
 
 /// The Model receiver is already known from the staged appearance.
@@ -68,6 +70,9 @@ pub(super) fn configure_in(
     );
     dynamic.disallow_hiding = !receivers.allow_hiding;
     dynamic.lite = receivers.lite;
+    if receivers.stays_afar {
+        reader.kept_afar.insert(object.guid);
+    }
     if let Some(components) = reader.components.get_mut(&object.guid) {
         components.apply_animation_options(receivers.realtime, receivers.sim_pose);
     }
@@ -185,6 +190,7 @@ pub(super) fn forget(reader: &mut Reader, guid: u64) {
     reader.scene_entries.retain(|(owner, _), _| *owner != guid);
     reader.plant_nodes.remove(&guid);
     reader.prop_origins.remove(&guid);
+    reader.kept_afar.remove(&guid);
 }
 
 /// A created model only becomes visible once the scene pump consumes its
@@ -260,7 +266,7 @@ pub(super) fn object_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32,
 /// distance model of a lot has its walls, roofs and fences but not these. In
 /// the installed worlds they have this bit of the saved Model flags, and so do
 /// some smaller things. How the catalog sets the bit is
-/// unknown, so an object created in play does not count.
+/// unknown, so an object created in play counts only by its catalog record.
 fn is_building(object: &crate::saved_world_objects::SavedWorldObject) -> bool {
     const BUILDING: u32 = 1 << 17;
     (object.transfer.as_ref())
@@ -284,6 +290,12 @@ pub(super) fn kept_afar(
         .filter(|object| is_building(object) || object.catalog.is_some_and(&mut stays))
         .map(|object| object.guid)
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn stays_afar(guid: u64) -> bool {
+    let readers = READERS.lock().unwrap();
+    (readers.active.as_ref()).is_some_and(|reader| reader.kept_afar.contains(&guid))
 }
 
 /// Whether the object is a building or plant of a lot other than the one in
@@ -1133,6 +1145,7 @@ mod tests {
                 allow_hiding: true,
                 model_flags,
                 lite: None,
+                stays_afar: false,
             },
         )?;
         Ok(object)
@@ -1308,24 +1321,27 @@ mod tests {
         Ok(())
     }
 
-    /// A library lot has a tree object for a whole group of plants.
-    #[test]
-    fn a_created_tree_brings_all_its_plants_to_the_scene_and_takes_them_away() -> Result<()> {
+    /// Where [`planted`] puts the owner of the plants.
+    const PLANTED_AT: [f32; 3] = [5., 2., 3.];
+
+    /// A world with two lots and, on the first, a created tree of two plants
+    /// that has not entered the scene yet.
+    fn planted(
+        [lot, other]: [u64; 2],
+        stays_afar: bool,
+    ) -> Result<(reader::SavedNativeReader, StagedObject)> {
         use oh_formats::lot::{PlantGroup, PlantInstance};
-        let _lock = reader::TEST_WORLD
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lot = 29;
+        let binding = |id| reader::SavedLotBinding {
+            id,
+            editable: 1,
+            reserved: 0,
+        };
         let world = reader::SavedNativeReader::mount(
             NativeObjects::from_saved([])?,
             [],
             vec![],
             71,
-            vec![reader::SavedLotBinding {
-                id: lot,
-                editable: 1,
-                reserved: 0,
-            }],
+            vec![binding(lot), binding(other)],
             Default::default(),
             None,
         )?;
@@ -1346,6 +1362,7 @@ mod tests {
             allow_hiding: true,
             model_flags: 0,
             lite: None,
+            stays_afar,
         };
         configure(tree, receivers)?;
         assert!(reader::publish_object(tree));
@@ -1368,8 +1385,7 @@ mod tests {
         let mut readers = READERS.lock().unwrap();
         let reader = readers.active.as_mut().unwrap();
         // The owner stands a metre away from the matrices of the file.
-        let moved = [5., 2., 3.];
-        assert!(reader.world.set_dynamic_position(tree.handle, moved));
+        assert!(reader.world.set_dynamic_position(tree.handle, PLANTED_AT));
         let components = reader.components.entry(guid).or_default();
         let shape = reader::route_candidates::Tree::from_group(&group);
         components.tree = Some(Box::new(shape));
@@ -1386,6 +1402,18 @@ mod tests {
             },
         );
         drop(readers);
+        Ok((world, tree))
+    }
+
+    /// A library lot has a tree object for a whole group of plants.
+    #[test]
+    fn a_created_tree_brings_all_its_plants_to_the_scene_and_takes_them_away() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lot = 29;
+        let (world, tree) = planted([lot, 30], false)?;
+        let (guid, moved) = (tree.guid, PLANTED_AT);
         pump();
         assert!(
             frame(lot).unwrap().is_empty(),
@@ -1414,6 +1442,67 @@ mod tests {
         assert!(frame(lot).unwrap().is_empty());
         let readers = READERS.lock().unwrap();
         assert!(readers.active.as_ref().unwrap().plant_nodes.is_empty());
+        Ok(())
+    }
+
+    /// The view of a lot also has the plants that were planted in play on other
+    /// lots, and copies of them, each plant once and with a handle of its own.
+    #[test]
+    fn a_plant_created_in_play_is_in_the_view_of_other_lots_until_it_is_gone() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (lot, other) = (29, 30);
+        let seen = |lot| -> Vec<_> {
+            let nodes = frame(lot).unwrap();
+            let handles: BTreeSet<_> = nodes.iter().map(|node| node.model.handle).collect();
+            assert_eq!(handles.len(), nodes.len(), "two plants share a handle");
+            assert!(!handles.contains(&0));
+            nodes.iter().map(|node| node.model.guid).collect()
+        };
+        let kept = || {
+            let readers = READERS.lock().unwrap();
+            readers.active.as_ref().unwrap().kept_afar.clone()
+        };
+
+        let (world, tree) = planted([lot, other], true)?;
+        let guid = tree.guid;
+        reader::add_object_to_scene(guid);
+        pump();
+        assert_eq!(seen(other), [guid; 2]);
+        assert_eq!(seen(lot), [guid; 2]);
+        // On another lot it is still in both views.
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.locations.insert(
+                guid,
+                SavedPlacedLocation {
+                    lot: other,
+                    level: 0,
+                    room: None,
+                },
+            );
+        }
+        assert_eq!(seen(other), [guid; 2]);
+        assert_eq!(seen(lot), [guid; 2]);
+
+        // Build mode replaces a group by copies of it, one for each plant.
+        let copy = reader::object_clone::Preview::new(guid).unwrap();
+        assert_eq!(kept(), BTreeSet::from([guid, copy.guid()]));
+        assert_eq!(reader::destroy_dynamic(guid), Some(true));
+        assert_eq!(kept(), BTreeSet::from([copy.guid()]));
+        drop(copy);
+        assert!(kept().is_empty());
+        assert!(seen(lot).is_empty() && seen(other).is_empty());
+        drop(world);
+
+        // What the catalog does not keep is only in the view of its own lot.
+        let (_world, chair) = planted([lot, other], false)?;
+        reader::add_object_to_scene(chair.guid);
+        pump();
+        assert_eq!(seen(lot), [chair.guid; 2]);
+        assert!(seen(other).is_empty());
         Ok(())
     }
 

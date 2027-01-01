@@ -1051,6 +1051,7 @@ mod tests {
             allow_hiding: true,
             model_flags: 0,
             lite: Some(lite(9)),
+            stays_afar: false,
         };
         reader::scene_entry::configure(bought, receivers)?;
         let table = |keys| lot::KeyTable { keys, tail: &[] };
