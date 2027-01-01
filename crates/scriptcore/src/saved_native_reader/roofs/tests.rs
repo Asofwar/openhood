@@ -813,3 +813,57 @@ fn a_followed_object_takes_the_camera_over_the_edge_of_a_lot_without_a_jump() ->
         Ok(())
     })
 }
+
+/// What the lot adds goes away on the map and comes back after it, both by the
+/// spring. The object is so high that the ratio of the terrain adds nothing.
+#[test]
+fn the_map_takes_the_height_of_a_lot_from_a_follow_without_a_jump() -> Result<()> {
+    use crate::saved_native_reader::camera;
+    with_world(5, |_| {
+        for begins_on_map in [false, true] {
+            tune_camera();
+            display_level::set_display_level(ID, 0);
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                reader.world =
+                    NativeObjects::from_saved([camera::tests::object(11, Some([0.; 3]))])?;
+                reader.camera_follow = None;
+            }
+            // Over the lot the target belongs at 0.75 and the object is at -0.25.
+            camera::set_position_and_target([1., 2.75, 1.], [-2., -0.25, 1.]);
+            let set_map = |map| {
+                let mut readers = READERS.lock().unwrap();
+                readers.active.as_mut().unwrap().camera_map = map;
+            };
+            // A view that is set so near the ground has closed the map.
+            set_map(begins_on_map);
+            camera::enable_object_follow(11, [-2., -0.25, 1.]);
+            let go = |steps: usize| {
+                let mut seen = vec![camera::target()[1]];
+                for _ in 0..steps {
+                    camera_step(0.02);
+                    seen.push(camera::target()[1]);
+                }
+                seen
+            };
+            let first = go(200);
+            let start = if begins_on_map { -0.25 } else { 0.75 };
+            assert!((first[200] - start).abs() < 0.01, "{}", first[200]);
+            let mut ways = vec![];
+            for (map, end) in [(true, -0.25), (false, 0.75)] {
+                // The mode changes at once, before the flight has moved the eye.
+                set_map(map);
+                let way = go(200);
+                assert!((way[200] - end).abs() < 0.01, "{map}: {}", way[200]);
+                ways.push(way);
+            }
+            for way in ways {
+                for pair in way.windows(2) {
+                    assert!((pair[1] - pair[0]).abs() < 0.1, "{pair:?}");
+                }
+            }
+        }
+        Ok(())
+    })
+}

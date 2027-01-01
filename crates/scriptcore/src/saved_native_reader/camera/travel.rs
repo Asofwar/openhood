@@ -257,32 +257,30 @@ pub(super) fn follow_centre(
     let eye = std::array::from_fn(|i| target[i] + sight[i]);
     // The floors that are shown count, so that a Sim in a basement stays in view.
     let view = SavedCameraView { eye, target };
-    if let Some(ground) = super::super::ambience::eye_ground(reader, &view) {
-        let floor = ground + t[46];
-        if !free || reader.camera_map {
-            target[1] += rise(floor, 0., &view);
-            return target;
-        }
-        let terrain = rise(floor, t[88], &view);
-        let package = crate::save_resource_scope::active_package().ok().flatten();
-        let more = if over_lot(reader, package.as_deref(), eye) {
-            rise(floor, t[89], &view) - terrain
-        } else {
-            0.
+    let ground = super::super::ambience::eye_ground(reader, &view);
+    let floor = ground.map_or(f32::NEG_INFINITY, |ground| ground + t[46]);
+    // The map and a locked camera do not ask for a lot. What the lot has added
+    // goes away by the same spring there, and comes back by it.
+    let lots = free && !reader.camera_map;
+    let terrain = rise(floor, if lots { t[88] } else { 0. }, &view);
+    let package = crate::save_resource_scope::active_package().ok().flatten();
+    let more = if lots && over_lot(reader, package.as_deref(), eye) {
+        rise(floor, t[89], &view) - terrain
+    } else {
+        0.
+    };
+    let spring = [t[71], t[72], t[90]];
+    target[1] += terrain;
+    if let Some(follow) = reader.camera_follow.as_mut() {
+        let lot = match follow.lot {
+            Some(lot) => lot.toward(more, spring, seconds),
+            None => CameraRaise {
+                height: more,
+                speed: 0.,
+            },
         };
-        let spring = [t[71], t[72], t[90]];
-        target[1] += terrain;
-        if let Some(follow) = reader.camera_follow.as_mut() {
-            let lot = match follow.lot {
-                Some(lot) => lot.toward(more, spring, seconds),
-                None => CameraRaise {
-                    height: more,
-                    speed: 0.,
-                },
-            };
-            follow.lot = Some(lot);
-            target[1] += lot.height;
-        }
+        follow.lot = Some(lot);
+        target[1] += lot.height;
     }
     target
 }
