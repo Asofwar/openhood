@@ -6,6 +6,8 @@
 
 `EnumSimpleHash` получает через отражение имя константы для `ScriptCore.Simulator.GetEnumSimpleName` и считает по нему хэш для `GetEnumSimpleHash`. [Правило поиска](../../docs/scriptcore/Simulator.md#имя-и-хэш-значения-перечисления)
 
+В `SimIFace` переписывание защищает `FinalizerQueue`: финализаторы Mono идут в своём потоке и пополняют очередь, пока задача её обходит. [Правило](../../docs/scriptcore/Simulator.md#очередь-финализаторов)
+
 `MintLayout` по телу CIL вычисляет позиции слов, которые транслятор Steam 1.67.2 присваивает инструкциям, и позицию возврата из каждого вызова. По ним сохранённый `mIPOffset` сопоставляется с вызовом CIL. [Правила](../../docs/scriptcore/TaskFrame.md#модель-позиций-слов-mint)
 
 `SavedTaskStack` продолжает сохранённый стек задачи в копиях методов кадров, собранных при загрузке через `DynamicMethod`. `SavedTaskLayout` хранит исходные образы, включая фреймворк оригинала, для поиска позиций. `SavedTaskResume` переводит контекст ScriptCore в такой стек и передаёт воркер планировщику. [Правила](../../docs/scriptcore/TaskFrame.md#продолжение-сохранённого-стека)
@@ -62,7 +64,7 @@ rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -platform:x86 -target:
 if ($LASTEXITCODE -ne 0) { throw 'oh-vp6 build failed' }
 
 Copy-Item -LiteralPath $cecil -Destination (Join-Path $shimOut 'Mono.Cecil.dll')
-foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'PhotoBridge.Tests.cs', 'SacsEventBridge.Tests.cs', 'AnimationPlaybackBridge.Tests.cs', 'CasModelBridge.Tests.cs', 'SavedProfileClock.Tests.cs', 'LiveWeather.Tests.cs', 'LiveSave.Tests.cs', 'LiveRefusals.Tests.cs', 'SavedObjectRows.Tests.cs', 'LiveCamera.Tests.cs', 'LiveEvents.Tests.cs', 'TaskPassBudget.Tests.cs', 'LiveState.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'TaskFrameCapture.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
+foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'PhotoBridge.Tests.cs', 'SacsEventBridge.Tests.cs', 'AnimationPlaybackBridge.Tests.cs', 'CasModelBridge.Tests.cs', 'SavedProfileClock.Tests.cs', 'LiveWeather.Tests.cs', 'LiveSave.Tests.cs', 'LiveRefusals.Tests.cs', 'SavedObjectRows.Tests.cs', 'LiveCamera.Tests.cs', 'LiveEvents.Tests.cs', 'TaskPassBudget.Tests.cs', 'LiveState.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'FinalizerQueue.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'TaskFrameCapture.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path
     rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
     if ($LASTEXITCODE -ne 0) { throw "oh-compat test compilation failed for $fixture" }
