@@ -953,6 +953,54 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_capture_shows_the_outer_side_of_distant_walls() -> Result<()> {
+        let mut descriptor = InstanceDescriptor::new_without_display_handle();
+        if cfg!(windows) {
+            descriptor.backends = Backends::DX12;
+        }
+        let instance = Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let gpu = (&device, &queue);
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let [outer, inner] = [[200, 40, 40, 255], [40, 40, 200, 255]].map(|color| {
+            let texel = PreparedTexture {
+                size: [1, 1],
+                row_pitch: 4,
+                layout: PixelLayout::Rgba8,
+                data: color.to_vec(),
+            };
+            preview.upload_baked_lot_image(&device, &queue, &texel)
+        });
+        // The side that looks away from the camera is drawn last.
+        let mut quad = quad();
+        quad.triangles.rotate_left(6);
+        let images = preview.bind_images([&outer, &inner]);
+        let mut quad = preview.upload(&device, &quad, &images, &[Some(0), Some(1)])?;
+        quad.mark_as_baked_lot();
+        let scene = SceneBatches {
+            surfaces: &[StaticBatch {
+                mesh: &quad,
+                parts: None,
+            }],
+            objects: None,
+        };
+        let camera = CameraView::look_at([0., 0., 3.], [0.; 3], 1., [0.1, 100.])?;
+        let mut probe = SceneProbe::new(&device, &preview, 16)?;
+        probe.set_raw_capture_color(true);
+        let light = SceneLight::default();
+        renderer.capture_probe(gpu, &preview, &mut probe, (&camera, 0.), &scene, light)?;
+        device.poll(PollType::wait_indefinitely())?;
+        assert!(probe.poll(gpu, &preview, || 1.)?);
+        let last = probe.captures[1].as_ref().context("no capture")?;
+        let [red, _, blue, _] = last.pixels[4][8 * 16 + 8];
+        assert!(red > blue, "{red} {blue}");
+        Ok(())
+    }
+
+    #[test]
     fn two_captures_blend_byte_by_byte() {
         let cube = |byte: u8| PreparedCube {
             faces: std::array::from_fn(|_| {
