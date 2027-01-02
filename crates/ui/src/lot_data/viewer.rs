@@ -2447,6 +2447,13 @@ impl OpenLot {
             .map(|level| level.id)
     }
 
+    /// Whether `view` opens a level below the ground.
+    fn opened_underground(&self, view: BuildingView) -> bool {
+        (view.opened_level())
+            .and_then(|id| self.lot_lighting_lowest_level.checked_add_unsigned(id))
+            .is_some_and(|level| level < 0)
+    }
+
     /// Returns the room light at a lot-local position, or none outdoors.
     pub fn interior_light_at(&self, level_id: u32, position: [f32; 3]) -> Option<[f32; 3]> {
         let source = interior_lightmap_solver::SolverLightmaps::new(
@@ -3353,6 +3360,17 @@ impl OpenLot {
         let ground_level = self.level_id(0);
         let live = matches!(pass, ScenePass::Live(_));
         let cas = matches!(pass, ScenePass::Cas);
+        // As in the original, a level under the ground is seen without the ground and
+        // everything around the lot, in front of black.
+        let underground = !cas && self.opened_underground(options.view);
+        let lit = camera;
+        let black;
+        let camera = if underground {
+            black = lit.clone().with_black_backdrop();
+            &black
+        } else {
+            lit
+        };
         let LotParticles {
             swarm: particles,
             jet_rate,
@@ -3388,6 +3406,7 @@ impl OpenLot {
             )?;
         }
         let uses_distant_terrain = !cas
+            && !underground
             && options.light.shadows
             && (self
                 .world_terrain_selection
@@ -3854,10 +3873,10 @@ impl OpenLot {
         let drawn = reflections.into_iter().zip(&reflected_parts);
         for (index, (reflection, parts)) in drawn.enumerate() {
             let view = &reflection.view;
-            let land = reflection.outdoors && !cas;
+            let land = reflection.outdoors && !cas && !underground;
             let shows = |bounds| view.aabb_visible(bounds);
             let mut reflected = Vec::new();
-            if !cas {
+            if !cas && !underground {
                 reflected.push(StaticBatch {
                     mesh: &self.terrain,
                     parts: None,
@@ -4011,14 +4030,25 @@ impl OpenLot {
                 |bounds| camera.aabb_visible(bounds),
             ));
         }
+        self.picking.world_terrain(surfaces.len());
+        // The pointer still finds the ground that is not drawn, behind everything else.
+        let mut ground = Vec::new();
+        let (local_surface_count, overlap_end) = if underground {
+            ground.push(surfaces.remove(0));
+            ground.extend(surfaces.drain(local_surface_count - 1..));
+            self.picking.hide_ground(surfaces.len());
+            (surfaces.len(), surfaces.len())
+        } else {
+            (local_surface_count, overlap_end)
+        };
         let distant_world_terrain_mesh_draws = surfaces.len() - overlap_end;
         let world_terrain_mesh_draws = surfaces.len() - local_surface_count;
         let local_and_terrain_count = surfaces.len();
-        self.picking.world_terrain(local_and_terrain_count);
+        let around_lot = !cas && !underground;
         surfaces.extend(
             self.neighborhood_lods
                 .iter()
-                .filter(|_| !cas)
+                .filter(|_| around_lot)
                 .filter_map(|mesh| {
                     let batch = mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))?;
                     self.picking.surface(Surface::Neighbor(mesh.lot));
@@ -4027,7 +4057,7 @@ impl OpenLot {
         );
         let neighborhood_lod_draws = surfaces.len() - local_and_terrain_count;
         let before_streets = surfaces.len();
-        if !cas {
+        if around_lot {
             surfaces.extend(
                 near_land::street_batches(
                     (&self.streets, self.near_land.as_ref()),
@@ -4041,7 +4071,7 @@ impl OpenLot {
         let sea = self
             .sea
             .as_ref()
-            .filter(|_| !cas)
+            .filter(|_| around_lot)
             .filter(|sea| camera.eye()[1] > sea.surface_y)
             .and_then(|sea| {
                 sea.surface
@@ -4053,7 +4083,7 @@ impl OpenLot {
         }
         surfaces.extend(sea);
         let lot_water = (self.lot_water.as_ref())
-            .filter(|_| !cas)
+            .filter(|_| around_lot)
             .and_then(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds)));
         if lot_water.is_some() {
             self.picking.surface(Surface::Sea);
@@ -4135,6 +4165,7 @@ impl OpenLot {
                 surfaces: &surfaces,
                 objects: Some(prepared.pick_instances(self.individual_object_draws)),
             },
+            &ground,
             particles,
         )?;
         drop(mirrors);

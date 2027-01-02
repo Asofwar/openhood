@@ -765,7 +765,8 @@ impl SceneRenderer {
         let lighting =
             self.resources
                 .lighting_for_scene(device, terrain.map(|(_, view)| view), probe);
-        let sky = camera.sky_gradient().map(|gradient| {
+        let shown_sky = camera.sky_gradient().filter(|_| !camera.black_backdrop);
+        let sky = shown_sky.map(|gradient| {
             let sky = passes.resources.sky(sampled);
             let shown = sky.write(queue, camera, gradient);
             (sky, shown)
@@ -827,10 +828,17 @@ impl SceneRenderer {
                 depth,
                 "Lot color",
                 Some(Color {
-                    r: 0.09,
-                    g: 0.11,
-                    b: 0.14,
                     a: f64::from(u8::from(bloom.is_none())),
+                    ..if camera.black_backdrop {
+                        Color::BLACK
+                    } else {
+                        Color {
+                            r: 0.09,
+                            g: 0.11,
+                            b: 0.14,
+                            a: 1.,
+                        }
+                    }
                 }),
                 if refract {
                     StoreOp::Store

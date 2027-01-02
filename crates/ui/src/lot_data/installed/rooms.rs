@@ -187,6 +187,7 @@ pub(super) fn read(
             cell_rooms: cells.clone(),
             wall_rooms: wall_labels.clone(),
             wall_top: None,
+            ground: None,
         },
         cells,
         lighting,

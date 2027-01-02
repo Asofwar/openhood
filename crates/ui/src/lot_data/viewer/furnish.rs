@@ -134,7 +134,7 @@ impl Furnished {
         let mut cuts = openings.apply(lot, &mut roof_details.near, vfs, parts.lowest_level, &[]);
         opening_issues.append(&mut cuts.issues);
         issues.extend(opening_issues);
-        Self {
+        let mut furnished = Self {
             appearance,
             finishes,
             roof_details,
@@ -149,7 +149,13 @@ impl Furnished {
             on_wall: hanging,
             openings,
             cuts,
-        }
+        };
+        let holes = furnished.floor_holes(lot);
+        furnished.room_surfaces.ground = Some(structures::IntactGround {
+            level: furnished.lowest_level.unsigned_abs(),
+            cells: holes.iter().map(|hole| !hole).collect(),
+        });
+        furnished
     }
 
     /// The shading maps of the building. A lot without rooms has none.

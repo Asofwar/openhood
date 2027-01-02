@@ -53,7 +53,8 @@ struct Bench {
 
 impl Bench {
     fn new() -> Result<Self> {
-        let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let gpu =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(gpu.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
@@ -620,6 +621,154 @@ fn a_pool_opens_the_ground_of_a_flat_lot() -> Result<()> {
         image::DynamicImage::from(picture).to_rgb8().save(path)?;
     }
     Ok(())
+}
+
+/// Places of a lot with a basement.
+struct Pits {
+    /// The cells in the middle of 3x3 tiles of basement floor under whole ground.
+    under_grass: Vec<[u32; 2]>,
+    /// The same for tiles without such a floor whose ground is open.
+    open: Vec<[u32; 2]>,
+    /// The starts of the basement walls with whole ground on both sides, without and
+    /// with a wall of the house on them.
+    edges: [Vec<[u32; 2]>; 2],
+}
+
+fn pits(lot: &LotSpec, ground: &structures::IntactGround) -> Pits {
+    let [width, depth] = lot.size;
+    let below = ground.level - 1;
+    let floored = |x: u32, z: u32| {
+        lot.floors.iter().any(|floor| {
+            let ([ax, az], [bx, bz]) = (floor.bounds.min, floor.bounds.max);
+            floor.level == below && (ax..bx).contains(&x) && (az..bz).contains(&z)
+        })
+    };
+    let whole = |x: u32, z: u32| ground.cells[(z * width + x) as usize];
+    let inner = |x: u32, z: u32| (2..width - 2).contains(&x) && (2..depth - 2).contains(&z);
+    let cells = |floor: bool| {
+        let all = (2..depth - 2).flat_map(|z| (2..width - 2).map(move |x| [x, z]));
+        let fits = all.filter(|&[x, z]| {
+            let mut around = (z - 1..z + 2).flat_map(|z| (x - 1..x + 2).map(move |x| (x, z)));
+            around.all(|(x, z)| floored(x, z) == floor && whole(x, z) == floor)
+        });
+        fits.collect()
+    };
+    let on = |level| lot.walls.iter().filter(move |wall| wall.level == level);
+    let edges = [false, true].map(|house| {
+        let walls = on(below).filter(|wall| {
+            let [x, z] = [0, 1].map(|i| wall.from[i].min(wall.to[i]));
+            let over = on(ground.level).any(|high| {
+                [high.from, high.to] == [wall.from, wall.to]
+                    || [high.to, high.from] == [wall.from, wall.to]
+            });
+            let beside = match wall.from[0] == wall.to[0] {
+                true => [(x.wrapping_sub(1), z), (x, z)],
+                false => [(x, z.wrapping_sub(1)), (x, z)],
+            };
+            over == house && beside.into_iter().all(|(x, z)| inner(x, z) && whole(x, z))
+        });
+        walls.map(|wall| wall.from).collect()
+    });
+    Pits {
+        under_grass: cells(true),
+        open: cells(false),
+        edges,
+    }
+}
+
+/// A basement of a lot of the game lies under grass. From its own level it is seen
+/// without the ground, in front of black, and the pointer still finds the ground.
+/// `OPENHOOD_TEST_PICTURE` gets a basement wall under the lawn and one under a
+/// wall of the house from above, then the level of the basement in three places.
+#[test]
+#[ignore = "requires the installed game and a wgpu adapter"]
+fn a_basement_under_grass_is_seen_from_its_level() -> Result<()> {
+    let game = std::env::var("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+    let world = format!("{game}/EP2/GameData/Shared/NonPackaged/Worlds/Twinbrook.world");
+    let mut bench = Bench::new()?;
+    let id = 0x8C41_002E_4010_A220;
+    let mut lot = bench.open_in(&world, id, Vec::new())?;
+    // The building of an edit in the live game comes this way.
+    let building = rebuilt(&bench, &mut lot, Vec::new())?;
+    lot.install(&bench.device, *building)?;
+    let spec = lot.scene.snapshot().context("no lot")?;
+    let build = lot.build.as_ref().context("no building")?;
+    let ground = build.room_surfaces.ground.as_ref().context("no ground")?;
+    let pits = pits(&spec, ground);
+    let level = ground.level - 1;
+    let elevation = |id| {
+        spec.levels
+            .iter()
+            .find(|level| level.id == id)
+            .unwrap()
+            .elevation
+    };
+    let (floor, lawn) = (elevation(level), elevation(ground.level));
+    let middle = |[x, z]: [u32; 2], y| Vec3::new(x as f32 + 0.5, y, z as f32 + 0.5);
+    let cells = &pits.under_grass;
+    let pit = *cells
+        .get(cells.len() / 2)
+        .context("no basement under grass")?;
+    let [bare, house] = &pits.edges;
+    // The one that lies farthest from the house shows the lawn alone.
+    let from_house = |place: &&[u32; 2]| {
+        let house = spec.walls.iter().filter(|wall| wall.level == ground.level);
+        let far = house.map(|wall| [0, 1].map(|i| wall.from[i].abs_diff(place[i])));
+        far.map(|[x, z]| x.max(z)).min()
+    };
+    let bare = bare.iter().max_by_key(from_house);
+    let bare = *bare.context("no basement wall under the lawn")?;
+    let house = *house.first().context("no house wall over a basement")?;
+    let high = |target| LotCamera::facing(target + Vec3::new(3., 14., 4.), target);
+
+    let mut pictures = Vec::new();
+    bench.view = BuildingView::WallsUp(ground.level);
+    for place in [bare, house] {
+        lot.start = high(middle(place, lawn));
+        pictures.extend(bench.settle(&mut lot)?);
+    }
+    bench.view = BuildingView::WallsUp(level);
+    lot.start = high(middle(pit, floor));
+    let below = bench.settle(&mut lot)?;
+    pictures.extend(&below);
+    // Every place where nothing is drawn is black.
+    let mut aside = Vec::new();
+    let open = *pits.open.first().context("no open ground")?;
+    for cell in [open, [1, 1]] {
+        lot.start = high(middle(cell, lawn));
+        let picture = bench.settle(&mut lot)?;
+        aside.push(centre(&picture));
+        let hit = picked(&bench, &mut lot)?;
+        pictures.extend(picture);
+        if cell == [1, 1] {
+            let hit = hit.context("no ground under the pointer")?;
+            assert_eq!((hit.kind, hit.guid), (SceneHitKind::Terrain, id));
+        }
+    }
+    if let Some(path) = std::env::var_os("OPENHOOD_TEST_PICTURE") {
+        let height = (pictures.len() / 4) as u32 / SIZE[0];
+        let picture = image::RgbaImage::from_raw(SIZE[0], height, pictures);
+        let picture = picture.context("no picture")?;
+        image::DynamicImage::from(picture).to_rgb8().save(path)?;
+    }
+    lot.start = high(middle(pit, floor));
+    let hit = picked(&bench, &mut lot)?.context("nothing under the pointer")?;
+    assert_eq!((hit.kind, hit.level), (SceneHitKind::Floor, Some(-1)));
+    assert_ne!(centre(&below), [0; 3]);
+    assert!(aside.iter().all(|colour| *colour == [0; 3]), "{aside:?}");
+    Ok(())
+}
+
+fn centre(picture: &[u8]) -> [u8; 3] {
+    let pixel = (SIZE[1] / 2 * SIZE[0] + SIZE[0] / 2) as usize * 4;
+    [picture[pixel], picture[pixel + 1], picture[pixel + 2]]
+}
+
+/// What the pointer in the middle of the picture finds.
+fn picked(bench: &Bench, lot: &mut OpenLot) -> Result<Option<SceneHit>> {
+    lot.set_pick_cursor(Some([0.5; 2]));
+    bench.frame(lot)?;
+    lot.picked()
 }
 
 /// The weather of a game whose sky has this hour, and its next reflection.

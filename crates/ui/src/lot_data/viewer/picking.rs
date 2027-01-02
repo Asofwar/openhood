@@ -4,6 +4,7 @@ use anyhow::{ensure, Context, Result};
 use glam::{Quat, Vec3};
 use oh_render::preview::{
     wgpu, CameraView, PickedGeometry, PreviewRenderer, SceneBatches, ScenePicker, SceneProbe,
+    StaticBatch,
 };
 
 use super::{installed::roads, objects::UNCLICKABLE, OpenLot, StructureKind};
@@ -77,6 +78,8 @@ pub(super) struct ScenePicking {
     placements: Vec<usize>,
     held: Option<usize>,
     picker: Option<ScenePicker>,
+    /// The ground that the view leaves out, and whether this view does.
+    ground: (Option<ScenePicker>, bool),
     coverage: Option<ScenePicker>,
     collect_coverage: bool,
 }
@@ -99,6 +102,7 @@ impl ScenePicking {
         self.submitted_eye = None;
         self.surfaces.clear();
         self.placements.clear();
+        self.ground.1 = false;
     }
 
     pub(super) fn surface(&mut self, surface: Surface) {
@@ -113,6 +117,16 @@ impl ScenePicking {
         }
     }
 
+    /// Takes the lot terrain, which comes first, and the world terrain behind the first
+    /// `count` other surfaces out of the view.
+    pub(super) fn hide_ground(&mut self, count: usize) {
+        if !self.surfaces.is_empty() {
+            self.surfaces.remove(0);
+            self.surfaces.truncate(count);
+        }
+        self.ground.1 = true;
+    }
+
     pub(super) fn placements(&mut self) -> Option<&mut Vec<usize>> {
         (self.cursor.is_some() || self.collect_coverage).then_some(&mut self.placements)
     }
@@ -123,6 +137,7 @@ impl ScenePicking {
         preview: &PreviewRenderer,
         view: (&CameraView, [u32; 2], Option<&SceneProbe>),
         batches: &SceneBatches<'_>,
+        ground: &[StaticBatch<'_>],
         particles: Option<&oh_render::preview::ParticlePass>,
     ) -> Result<()> {
         if self.cursor.is_none() && !self.collect_coverage {
@@ -183,6 +198,15 @@ impl ScenePicking {
             batches
         };
         picker.submit_with_particles(gpu, preview, view, batches, cursor, particles)?;
+        if self.ground.1 {
+            let hidden = SceneBatches {
+                surfaces: ground,
+                objects: None,
+            };
+            (self.ground.0)
+                .get_or_insert_with(|| ScenePicker::new(gpu.0, preview))
+                .submit_with_particles(gpu, preview, view, &hidden, cursor, None)?;
+        }
         self.submitted_eye = Some(view.0.eye());
         Ok(())
     }
@@ -287,18 +311,21 @@ impl OpenLot {
         let Some(eye) = state.submitted_eye else {
             return Ok(None);
         };
-        let Some(sample) = state
-            .picker
-            .as_ref()
-            .context("missing scene picker")?
-            .sample()?
-        else {
-            return Ok(None);
+        let seen = state.picker.as_ref().context("missing scene picker")?;
+        let (sample, owner) = if let Some(sample) = seen.sample()? {
+            let owner = self.picked_owner(sample.geometry);
+            (sample, owner.context("missing picked geometry owner")?)
+        } else {
+            // A tool under the ground goes on along the ray that meets the ground.
+            let ground = state.ground.0.as_ref().filter(|_| state.ground.1);
+            let Some(sample) = ground.map(ScenePicker::sample).transpose()?.flatten() else {
+                return Ok(None);
+            };
+            let lot = matches!(sample.geometry, PickedGeometry::Surface { index: 0, .. });
+            let lot = state.lot.filter(|_| lot).unwrap_or_default();
+            (sample, (SceneHitKind::Terrain, lot, None))
         };
         let origin = self.world_origin.context("missing pick world transform")?;
-        let owner = self
-            .picked_owner(sample.geometry)
-            .context("missing picked geometry owner")?;
         Ok(Some(SceneHit::from_lot(
             origin,
             self.probe_yaw,

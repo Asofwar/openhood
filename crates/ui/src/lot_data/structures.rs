@@ -50,7 +50,7 @@ pub struct StructurePart {
     /// This copy has no window openings. It is drawn instead of the other one with the
     /// same ends, except in build mode.
     closed: bool,
-    /// Level whose floor lies on this wall cap from above. The range is hidden
+    /// Level whose floor or ground lies on this wall cap from above. The range is hidden
     /// whenever that level's floors are drawn, so the two never fight for depth.
     under: Option<u32>,
     /// Wall graph edge of a near gable end, whose `id` names its roof.
@@ -593,6 +593,42 @@ pub(super) struct WallHeights {
     pub half_wall: Option<Tgi>,
 }
 
+/// The cells of the lot whose ground is drawn, with X fastest.
+#[derive(Debug)]
+pub(super) struct IntactGround {
+    /// The level that stands on the ground.
+    pub level: u32,
+    pub cells: Vec<bool>,
+}
+
+impl IntactGround {
+    /// Whether the ground is drawn in the cell of `probe` and passes through height `y`
+    /// at `line`, a point on the edge of that cell.
+    fn covers(&self, lot: &LotSpec, probe: Vec2, line: Vec2, y: f32) -> bool {
+        let [width, depth] = lot.size;
+        let cell = (probe / lot.cell_size).floor();
+        if cell.cmplt(Vec2::ZERO).any() || cell.x >= width as f32 || cell.y >= depth as f32 {
+            return false;
+        }
+        let [x, z] = [cell.x as u32, cell.y as u32];
+        if self.cells.get((z * width + x) as usize) != Some(&true) {
+            return false;
+        }
+        let height = |x: u32, z: u32| lot.terrain.heights.get((z * (width + 1) + x) as usize);
+        let [Some(&a), Some(&b), Some(&c), Some(&d)] = [
+            height(x, z),
+            height(x + 1, z),
+            height(x, z + 1),
+            height(x + 1, z + 1),
+        ] else {
+            return false;
+        };
+        let at = (line / lot.cell_size - cell).clamp(Vec2::ZERO, Vec2::ONE);
+        let [near, far] = [a + (b - a) * at.x, c + (d - c) * at.x];
+        (near + (far - near) * at.y - y).abs() < 1e-3
+    }
+}
+
 /// Room data that decides how building surfaces are cut away and lit.
 #[derive(Debug, Default)]
 pub(super) struct RoomSurfaces {
@@ -612,6 +648,8 @@ pub(super) struct RoomSurfaces {
     pub wall_rooms: BTreeMap<u32, [u32; 2]>,
     /// The color of the wall tops in this world; `None` is the one of the game.
     pub wall_top: Option<[u8; 4]>,
+    /// The ground over the levels below it, `None` for a lot that is not of the game.
+    pub ground: Option<IntactGround>,
 }
 
 impl RoomSurfaces {
@@ -846,6 +884,10 @@ pub(super) fn prepare_with_openings(
             under_levels.push(Some(level));
         }
     }
+    let ground = (room_surfaces.ground.as_ref()).filter(|g| elevations.contains_key(&g.level));
+    if let Some(ground) = ground.filter(|g| !under_levels.contains(&Some(g.level))) {
+        under_levels.push(Some(ground.level));
+    }
     let class_of = |wall: &WallSpec| match room_surfaces.wall_classes.get(&wall.id) {
         Some(&class) => class,
         None if wall_heights(wall).half_wall.is_some() => WallClass::LOW,
@@ -925,8 +967,11 @@ pub(super) fn prepare_with_openings(
             .unwrap_or_default();
         // A storey-high wall ends on the floor plane of the level above; the half of
         // its cap under that floor gets its own range, hidden along with the floor.
-        let covering = |point: Vec2, y: f32| {
-            flat_floors
+        // The top of a basement wall lies in the plane of the ground in the same way. That
+        // the ground covers it is our rule: how the original orders the two is not known.
+        let grass = ground.filter(|ground| wall.level < ground.level);
+        let covering = |point: Vec2, line: Vec2, y: f32| {
+            let floor = flat_floors
                 .iter()
                 .find(|(level, plane, min, max)| {
                     *level != wall.level
@@ -934,7 +979,12 @@ pub(super) fn prepare_with_openings(
                         && point.cmpgt(*min).all()
                         && point.cmplt(*max).all()
                 })
-                .map(|&(level, ..)| level)
+                .map(|&(level, ..)| level);
+            floor.or_else(|| {
+                grass
+                    .filter(|ground| ground.covers(lot, point, line, y))
+                    .map(|ground| ground.level)
+            })
         };
         let mut face =
             |material, facing, sides: &[WallSide], (raised, windows), lighting, under| {
@@ -952,13 +1002,14 @@ pub(super) fn prepare_with_openings(
                 }
                 if sides.is_empty() {
                     // The cap's height where the probe point projects onto the wall line.
-                    let y = |point: Vec2| {
+                    let covering = |point: Vec2| {
                         let fraction = (point - from).dot(along) / along.length_squared();
-                        geometry.y(fraction, wall.height)
+                        let y = geometry.y(fraction, wall.height);
+                        covering(point, from + along * fraction, y)
                     };
                     // No floor above is drawn over a lowered wall.
                     geometry.cap(&mut mesh, top, |point| match raised {
-                        [true, true] => covering(point, y(point)) == under,
+                        [true, true] => covering(point) == under,
                         _ => under.is_none(),
                     });
                     // The end faces belong to no floor, so they are built once.
@@ -2161,6 +2212,58 @@ mod tests {
         let opened = cap_depths(BuildingView::Cutaway(1))?;
         assert!(opened.iter().any(|&z| z > 5. + half - 1e-5));
         assert!(opened.iter().any(|&z| z < 5. - half + 1e-5));
+        Ok(())
+    }
+
+    #[test]
+    fn the_ground_hides_the_half_of_a_basement_wall_cap_that_it_covers() -> Result<()> {
+        // Level 2 stands on the ground at 3.12 m, where wall 10 of the level below ends.
+        // The ground is cut open on the z > 5 side of the wall.
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.floors.retain(|floor| floor.level != 2);
+        let [width, depth] = lot.size;
+        let cells: Vec<_> = (0..width * depth).map(|cell| cell / width < 5).collect();
+        let sides = |lot: &LotSpec, view| -> Result<[bool; 2]> {
+            let surfaces = RoomSurfaces {
+                ground: Some(IntactGround {
+                    level: 2,
+                    cells: cells.clone(),
+                }),
+                ..RoomSurfaces::default()
+            };
+            let structures = prepare_structures_with_details(
+                lot,
+                &RoofDetails::default(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &surfaces,
+                &BTreeMap::new(),
+            )?
+            .unwrap();
+            let mesh = structures.mesh();
+            let mut visible = Vec::new();
+            structures.visible_parts([12., 30., 9.], view, RoofVisibility::Hidden, &mut visible)?;
+            let depths = (visible.iter())
+                .filter(|&&i| {
+                    let part = &structures.parts[i];
+                    part.id == 10 && part.lighting == PartLighting::WallTop && !part.lowered()
+                })
+                .flat_map(|&i| mesh.parts[i].clone())
+                .map(|i| mesh.vertices[mesh.triangles[i as usize] as usize].position[2]);
+            let depths: Vec<_> = depths.collect();
+            Ok([
+                depths.iter().any(|&z| z < 5. - 1e-3),
+                depths.iter().any(|&z| z > 5. + 1e-3),
+            ])
+        };
+        // The ground is somewhere else.
+        lot.terrain.heights.fill(0.);
+        assert_eq!(sides(&lot, BuildingView::Exterior)?, [true; 2]);
+        lot.terrain.heights.fill(3.12);
+        assert_eq!(sides(&lot, BuildingView::Exterior)?, [false, true]);
+        assert_eq!(sides(&lot, BuildingView::WallsUp(2))?, [false, true]);
+        // A view from below the ground keeps the top.
+        assert_eq!(sides(&lot, BuildingView::WallsUp(1))?, [true; 2]);
         Ok(())
     }
 

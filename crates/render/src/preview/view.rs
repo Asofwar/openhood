@@ -387,6 +387,8 @@ pub struct CameraView {
     frustum: Option<ViewFrustum>,
     terrain_fog: Option<TerrainFog>,
     sky_gradient: Option<SkyGradient>,
+    /// Nothing but black lies behind the scene, and the sky only lights it.
+    pub(super) black_backdrop: bool,
     gamma_curve: Option<GammaCurve>,
     bloom_high_resolution: Option<bool>,
     sun_color: Option<[f32; 3]>,
@@ -526,6 +528,7 @@ impl CameraView {
             frustum: ViewFrustum::from_projection(matrix),
             terrain_fog: None,
             sky_gradient: None,
+            black_backdrop: false,
             gamma_curve: None,
             bloom_high_resolution: None,
             sun_color: None,
@@ -757,6 +760,12 @@ impl CameraView {
     /// Enables the authored sky background for this camera.
     pub fn with_sky_gradient(mut self, gradient: SkyGradient) -> Self {
         self.sky_gradient = Some(gradient);
+        self
+    }
+
+    /// Draws black behind the scene, as under the ground. The sky keeps its light.
+    pub fn with_black_backdrop(mut self) -> Self {
+        self.black_backdrop = true;
         self
     }
 
